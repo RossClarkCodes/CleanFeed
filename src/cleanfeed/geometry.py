@@ -185,7 +185,7 @@ def robust_polyfit(x: np.ndarray, y: np.ndarray, deg: int, iters: int = 4, w0: n
         r = y - fit
         s = 1.4826 * np.median(np.abs(r[w > 0])) + 1e-6
         k = 1.5 * s
-        hub = np.where(np.abs(r) <= k, 1.0, k / np.abs(r))
+        hub = np.minimum(1.0, k / np.maximum(np.abs(r), 1e-12))
         w = hub if w0 is None else hub * (w0 > 0)
     return fit
 
