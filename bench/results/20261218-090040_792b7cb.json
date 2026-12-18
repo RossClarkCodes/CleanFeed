@@ -1,0 +1,209 @@
+{
+  "timestamp": "2026-12-18T08:59:47",
+  "git": "792b7cb",
+  "input": "synthetic_pan_from_still.mp4",
+  "resolution": [
+    1920,
+    1080
+  ],
+  "fps": 60.0,
+  "machine": {
+    "cpu": 16,
+    "ram_gb": 63.4,
+    "gpu": "NVIDIA GeForce RTX 3070 Laptop GPU",
+    "torch": "2.11.0+cu128"
+  },
+  "note": "processing timings exclude decode/encode; end2end includes them (threaded).",
+  "modes": {
+    "cuda": {
+      "process": {
+        "pipeline": "classical-cuda",
+        "frame_ms": {
+          "mean": 15.984,
+          "p50": 15.777,
+          "p95": 17.511,
+          "p99": 19.174,
+          "max": 22.602,
+          "n": 360
+        },
+        "stages_ms": {
+          "shot": {
+            "mean": 1.566,
+            "p50": 1.502,
+            "p95": 1.992,
+            "p99": 2.337,
+            "max": 2.729,
+            "n": 360
+          },
+          "geometry": {
+            "mean": 5.666,
+            "p50": 5.552,
+            "p95": 6.426,
+            "p99": 7.377,
+            "max": 8.659,
+            "n": 360
+          },
+          "foreground": {
+            "mean": 0.649,
+            "p50": 0.638,
+            "p95": 0.738,
+            "p99": 0.937,
+            "max": 1.4,
+            "n": 360
+          },
+          "board_model": {
+            "mean": 2.529,
+            "p50": 2.492,
+            "p95": 2.838,
+            "p99": 3.087,
+            "max": 4.094,
+            "n": 360
+          },
+          "upload": {
+            "mean": 0.654,
+            "p50": 0.646,
+            "p95": 0.756,
+            "p99": 0.928,
+            "max": 0.992,
+            "n": 360
+          },
+          "composite": {
+            "mean": 2.812,
+            "p50": 2.787,
+            "p95": 2.988,
+            "p99": 3.238,
+            "max": 4.178,
+            "n": 360
+          },
+          "download": {
+            "mean": 1.947,
+            "p50": 1.886,
+            "p95": 2.178,
+            "p99": 3.786,
+            "max": 4.012,
+            "n": 360
+          }
+        },
+        "edited_frames": 360,
+        "frames": 360,
+        "deadline_misses_16_67ms": 48
+      },
+      "end2end": {
+        "frames": 360,
+        "wall_s": 9.05,
+        "fps": 39.8,
+        "latency_decode_to_encoder_ms": {
+          "mean": 86.696,
+          "p50": 82.988,
+          "p95": 97.491,
+          "p99": 206.511,
+          "max": 243.102,
+          "n": 360
+        },
+        "cpu_percent_of_one_core": 239.7,
+        "rss_mb": 2986.2,
+        "realtime_60fps": false
+      },
+      "gpu": {
+        "gpu_util_mean": 17.2,
+        "gpu_util_max": 20.0,
+        "vram_used_mb_max": 779.0,
+        "nvenc_util_mean": 12.6,
+        "nvdec_util_mean": 3.6,
+        "samples": 51,
+        "torch_peak_allocated_mb": 74.3
+      }
+    },
+    "cpu": {
+      "process": {
+        "pipeline": "classical-cpu",
+        "frame_ms": {
+          "mean": 33.573,
+          "p50": 33.129,
+          "p95": 36.696,
+          "p99": 38.693,
+          "max": 43.067,
+          "n": 360
+        },
+        "stages_ms": {
+          "shot": {
+            "mean": 1.549,
+            "p50": 1.446,
+            "p95": 2.216,
+            "p99": 2.546,
+            "max": 2.858,
+            "n": 360
+          },
+          "geometry": {
+            "mean": 5.568,
+            "p50": 5.495,
+            "p95": 6.277,
+            "p99": 6.836,
+            "max": 9.451,
+            "n": 360
+          },
+          "foreground": {
+            "mean": 0.653,
+            "p50": 0.644,
+            "p95": 0.755,
+            "p99": 0.938,
+            "max": 1.079,
+            "n": 360
+          },
+          "board_model": {
+            "mean": 2.601,
+            "p50": 2.574,
+            "p95": 2.969,
+            "p99": 3.26,
+            "max": 3.535,
+            "n": 360
+          },
+          "composite": {
+            "mean": 23.048,
+            "p50": 22.784,
+            "p95": 25.415,
+            "p99": 27.063,
+            "max": 29.791,
+            "n": 360
+          }
+        },
+        "edited_frames": 360,
+        "frames": 360,
+        "deadline_misses_16_67ms": 360
+      },
+      "end2end": {
+        "frames": 360,
+        "wall_s": 14.91,
+        "fps": 24.1,
+        "latency_decode_to_encoder_ms": {
+          "mean": 150.39,
+          "p50": 147.108,
+          "p95": 167.845,
+          "p99": 243.133,
+          "max": 265.555,
+          "n": 360
+        },
+        "cpu_percent_of_one_core": 509.2,
+        "rss_mb": 2987.4,
+        "realtime_60fps": false
+      },
+      "gpu": {
+        "gpu_util_mean": 4.6,
+        "gpu_util_max": 18.0,
+        "vram_used_mb_max": 779.0,
+        "nvenc_util_mean": 10.2,
+        "nvdec_util_mean": 3.5,
+        "samples": 91,
+        "torch_peak_allocated_mb": 0.0
+      }
+    }
+  },
+  "decode_only": {
+    "frames": 360,
+    "fps": 97.0
+  },
+  "encode_only_nvenc": {
+    "frames": 360,
+    "fps": 230.1
+  }
+}
