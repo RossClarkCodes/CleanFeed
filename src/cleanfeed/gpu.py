@@ -56,8 +56,13 @@ class GpuCompositor:
 
     def composite(self, frame_gpu: torch.Tensor, x0: int, board_top: np.ndarray, kick_top: np.ndarray,
                   field: np.ndarray, keep_cols: np.ndarray, keep_px: torch.Tensor | None = None,
-                  feather_frac: float = 0.08) -> tuple[torch.Tensor, torch.Tensor]:
-        """Returns (output uint8 HxWx3, alpha float HxW) on the GPU."""
+                  feather_frac: float = 0.08, rgb: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
+        """Returns (output uint8 HxWx3, alpha float HxW) on the GPU.
+
+        ``field`` is BGR (OpenCV convention); pass ``rgb=True`` when the frame tensor is RGB.
+        """
+        if rgb:
+            field = field[..., ::-1]
         h, w = frame_gpu.shape[:2]
         width = len(board_top)
         out = frame_gpu.clone()
@@ -81,7 +86,7 @@ class GpuCompositor:
             alpha = alpha * (keep_px[y_lo:y_hi, x0:x0 + width] == 0).float()
         # synthetic board: sample the (rows, width, 3) field at v = (y-top)/(bot-top)
         rows = field.shape[0]
-        fld = torch.as_tensor(field, device=self.dev, dtype=torch.float32).permute(2, 0, 1)[None]  # 1,3,R,W
+        fld = torch.as_tensor(np.ascontiguousarray(field), device=self.dev, dtype=torch.float32).permute(2, 0, 1)[None]  # 1,3,R,W
         v = ((ys - top) / (bot - top).clamp(min=1e-3)).clamp(0, 1) * rows - 0.5
         gy = (v.clamp(0, rows - 1) / max(rows - 1, 1)) * 2 - 1
         gx = (torch.arange(width, device=self.dev, dtype=torch.float32) / max(width - 1, 1)) * 2 - 1

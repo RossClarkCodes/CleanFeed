@@ -16,25 +16,30 @@ import numpy as np
 from .geometry import YELLOW_HI, YELLOW_LO, BoardGeometry
 
 
-def kickplate_occlusion(frame: np.ndarray, g: BoardGeometry, samples: int = 3) -> np.ndarray:
-    """Bool per board column: True where the kick plate is hidden by something in front of it."""
-    h = frame.shape[0]
+def kickplate_occlusion(frame, g: BoardGeometry, samples: int = 3) -> np.ndarray:
+    """Bool per board column: True where the kick plate is hidden by something in front of it.
+
+    ``frame`` is a BGR numpy array or a frame accessor (``cleanfeed.frames``) with sample_points.
+    """
+    if isinstance(frame, np.ndarray):
+        from .frames import CpuFrame
+        frame = CpuFrame(frame)
+    h = frame.height
     xs = np.arange(g.x0, g.x1)
-    votes = np.zeros(len(xs), np.int32)
-    for f in np.linspace(0.3, 0.7, samples):
-        y = np.clip(np.round(g.kick_top + f * (g.kick_bottom - g.kick_top)).astype(int), 0, h - 1)
-        px = frame[y, xs]                                     # (N, 3) BGR
-        hsv = cv2.cvtColor(px[None, :, :], cv2.COLOR_BGR2HSV)[0]
-        lo, hi = np.array(YELLOW_LO), np.array(YELLOW_HI)
-        yellow = np.all((hsv >= lo) & (hsv <= hi), axis=1)
-        votes += ~yellow
+    fr = np.linspace(0.3, 0.7, samples)[:, None]
+    ys = np.clip(np.round(g.kick_top[None, :] + fr * (g.kick_bottom - g.kick_top)[None, :]).astype(int), 0, h - 1)
+    px = frame.sample_points(ys, np.broadcast_to(xs[None, :], ys.shape))      # (samples, N, 3) BGR
+    hsv = cv2.cvtColor(np.ascontiguousarray(px, dtype=np.uint8), cv2.COLOR_BGR2HSV)
+    lo, hi = np.array(YELLOW_LO), np.array(YELLOW_HI)
+    yellow = np.all((hsv >= lo) & (hsv <= hi), axis=2)
+    votes = (~yellow).sum(axis=0)
     return votes >= (samples + 1) // 2
 
 
-def keep_columns(frame: np.ndarray, g: BoardGeometry, margin_frac: float = 0.35, min_margin: int = 4,
+def keep_columns(frame, g: BoardGeometry, margin_frac: float = 0.35, min_margin: int = 4,
                  min_run: int = 2) -> tuple[np.ndarray, np.ndarray]:
     """Bool per frame column: keep the whole board band there. Also returns the occlusion vector."""
-    w = frame.shape[1]
+    w = frame.shape[1] if isinstance(frame, np.ndarray) else frame.width
     occ = kickplate_occlusion(frame, g)
     # ignore isolated 1-px dropouts (compression noise); a real stick is >= 2 px at 1080p
     if min_run > 1 and occ.any():

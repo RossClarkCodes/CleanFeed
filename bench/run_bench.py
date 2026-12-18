@@ -153,6 +153,44 @@ def bench_end2end(path: str, n: int, device: str, out: Path) -> dict:
             "rss_mb": round(proc.memory_info().rss / 2**20, 1), "realtime_60fps": k / wall >= 59.5}
 
 
+def bench_gpu_resident(path: str, n: int, out: Path) -> dict:
+    """NVDEC -> process_gpu -> NVENC, frames never leave the GPU. Single thread: the decoder is
+    already threaded internally and NVENC is asynchronous, so Python only orchestrates."""
+    import torch
+
+    from cleanfeed.gpu_video import GpuVideoReader, GpuVideoWriter
+
+    reader = GpuVideoReader(path, max_frames=n)
+    w, h, fps = reader.width, reader.height, reader.info.fps
+    writer = GpuVideoWriter(str(out), w, h, fps, audio_from=path)
+    p = build_default(device="cuda", debug_masks=False)
+    lat, proc_ms, edited = [], [], 0
+    proc = psutil.Process()
+    proc.cpu_percent(None)
+    t0 = time.perf_counter()
+    k = 0
+    t_prev = time.perf_counter()
+    for f in reader:
+        t_dec = time.perf_counter()
+        r = p.process_gpu(f)
+        edited += r.edited
+        proc_ms.append(r.timings_ms["total"])
+        writer.write(r.output)
+        torch.cuda.current_stream().synchronize()
+        lat.append((time.perf_counter() - t_dec) * 1e3)
+        k += 1
+        t_prev = t_dec
+    del t_prev
+    wall = time.perf_counter() - t0
+    rc = writer.close()
+    return {"pipeline": p.name + "-resident", "frames": k, "edited_frames": edited, "wall_s": round(wall, 2),
+            "fps": round(k / wall, 1), "process_ms": stats(proc_ms),
+            "deadline_misses_16_67ms": int(sum(x > 1000 / 60 for x in proc_ms)),
+            "latency_decoded_to_encoded_ms": stats(lat), "cpu_percent_of_one_core": round(proc.cpu_percent(None), 1),
+            "rss_mb": round(proc.memory_info().rss / 2**20, 1), "realtime_60fps": k / wall >= 59.5,
+            "mux_rc": rc}
+
+
 def git_sha() -> str:
     try:
         return subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=ROOT, capture_output=True,
@@ -191,6 +229,18 @@ def main() -> int:
     result["decode_only"] = bench_decode(args.input, args.frames)
     result["encode_only_nvenc"] = bench_encode(frames, info.fps, tmp / "enc_only.mp4")
     for mode in args.modes.split(","):
+        if mode == "resident":
+            sampler = GpuSampler()
+            sampler.start()
+            import torch
+            torch.cuda.reset_peak_memory_stats()
+            e = bench_gpu_resident(args.input, args.frames, tmp / "e2e_resident.mp4")
+            sampler.stop_flag.set()
+            sampler.join()
+            e["gpu"] = sampler.summary()
+            e["gpu"]["torch_peak_allocated_mb"] = round(torch.cuda.max_memory_allocated() / 2**20, 1)
+            result["gpu_resident"] = e
+            continue
         sampler = GpuSampler()
         sampler.start()
         try:
@@ -215,16 +265,23 @@ def main() -> int:
           f"GPU: {result['machine'].get('gpu')}.", "",
           f"- Decode only (NVDEC -> BGR pipe): {result['decode_only']['fps']} fps",
           f"- Encode only (BGR pipe -> NVENC): {result['encode_only_nvenc']['fps']} fps", "",
-          "| mode | proc p50 | proc p95 | proc max | misses >16.67ms | e2e fps | e2e latency p50 | p95 | VRAM peak (smi) | GPU util |",
+          "| mode | proc p50 | proc p95 | proc max | misses >16.67ms | e2e fps | e2e latency p50 | p95 "
+          "| VRAM peak (smi) | GPU util |",
           "|---|---|---|---|---|---|---|---|---|---|"]
-    for mode, e in result["modes"].items():
+    for e in result["modes"].values():
         pr, ee, g = e["process"]["frame_ms"], e["end2end"], e["gpu"]
         lat = ee["latency_decode_to_encoder_ms"]
         md.append(f"| {e['process']['pipeline']} | {pr['p50']} | {pr['p95']} | {pr['max']} | "
                   f"{e['process']['deadline_misses_16_67ms']}/{e['process']['frames']} | {ee['fps']} | {lat.get('p50')} | "
                   f"{lat.get('p95')} | {g.get('vram_used_mb_max')} MB | {g.get('gpu_util_mean')}% |")
+    if "gpu_resident" in result:
+        e = result["gpu_resident"]
+        pr, lat, g = e["process_ms"], e["latency_decoded_to_encoded_ms"], e["gpu"]
+        md.append(f"| {e['pipeline']} (NVDEC->GPU->NVENC) | {pr['p50']} | {pr['p95']} | {pr['max']} | "
+                  f"{e['deadline_misses_16_67ms']}/{e['frames']} | {e['fps']} | {lat['p50']} | {lat['p95']} | "
+                  f"{g.get('vram_used_mb_max')} MB | {g.get('gpu_util_mean')}% |")
     md += ["", "Per-stage p50 / p95 (ms):", ""]
-    for mode, e in result["modes"].items():
+    for e in result["modes"].values():
         md.append(f"- {e['process']['pipeline']}: " + ", ".join(
             f"{k} {v['p50']}/{v['p95']}" for k, v in e["process"]["stages_ms"].items()))
     jpath.with_suffix(".md").write_text("\n".join(md) + "\n")

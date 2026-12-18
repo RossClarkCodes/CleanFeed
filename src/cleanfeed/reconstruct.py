@@ -37,9 +37,11 @@ class BoardModel:
     def reset(self) -> None:
         self.field = None
 
-    def update(self, frame: np.ndarray, g: BoardGeometry, keep_cols: np.ndarray | None = None,
+    def update(self, frame, g: BoardGeometry, keep_cols: np.ndarray | None = None,
                shift_x: float = 0.0) -> np.ndarray:
-        strip = sample_strip(frame, g)
+        """``frame``: BGR numpy array or a frame accessor with sample_strip (cleanfeed.frames)."""
+        strip = sample_strip(frame, g) if isinstance(frame, np.ndarray) else frame.sample_strip(g, STRIP_ROWS)
+        width = frame.shape[1] if isinstance(frame, np.ndarray) else frame.width
         rows = strip.shape[0]
         hsv = cv2.cvtColor(np.clip(strip, 0, 255).astype(np.uint8), cv2.COLOR_BGR2HSV)
         lum = hsv[..., 2].astype(np.float32)
@@ -51,7 +53,7 @@ class BoardModel:
         core = slice(int(0.2 * rows), int(np.ceil(0.85 * rows)))
         wc = white[core].astype(np.float32) * (lum[core] / 255.0) ** 4   # favour clean bright board
         sc = strip[core]
-        sigma = max(4.0, self.sigma_frac * frame.shape[1])
+        sigma = max(4.0, self.sigma_frac * width)
         num = cv2.GaussianBlur((sc * wc[..., None]).sum(0, keepdims=True), (0, 0), sigmaX=sigma, sigmaY=0.1)
         den = cv2.GaussianBlur(wc.sum(0, keepdims=True), (0, 0), sigmaX=sigma, sigmaY=0.1)[..., None]
         wcore = white[core]
