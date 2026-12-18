@@ -31,10 +31,10 @@ def kickplate_occlusion(frame: np.ndarray, g: BoardGeometry, samples: int = 3) -
     return votes >= (samples + 1) // 2
 
 
-def keep_mask(frame: np.ndarray, g: BoardGeometry, margin_frac: float = 0.35, min_margin: int = 4,
-              min_run: int = 2) -> tuple[np.ndarray, np.ndarray]:
-    """uint8 0/255 keep mask (full frame) and the per-column occlusion vector used to build it."""
-    h, w = frame.shape[:2]
+def keep_columns(frame: np.ndarray, g: BoardGeometry, margin_frac: float = 0.35, min_margin: int = 4,
+                 min_run: int = 2) -> tuple[np.ndarray, np.ndarray]:
+    """Bool per frame column: keep the whole board band there. Also returns the occlusion vector."""
+    w = frame.shape[1]
     occ = kickplate_occlusion(frame, g)
     # ignore isolated 1-px dropouts (compression noise); a real stick is >= 2 px at 1080p
     if min_run > 1 and occ.any():
@@ -53,6 +53,12 @@ def keep_mask(frame: np.ndarray, g: BoardGeometry, margin_frac: float = 0.35, mi
         np.add.at(cover, starts, 1)
         np.add.at(cover, ends, -1)
         keep_cols = np.cumsum(cover)[:w] > 0
-    mask = np.zeros((h, w), np.uint8)
+    return keep_cols, occ
+
+
+def keep_mask(frame: np.ndarray, g: BoardGeometry, **kw) -> tuple[np.ndarray, np.ndarray]:
+    """uint8 0/255 full-frame keep mask (whole columns) and the occlusion vector."""
+    keep_cols, occ = keep_columns(frame, g, **kw)
+    mask = np.zeros(frame.shape[:2], np.uint8)
     mask[:, keep_cols] = 255
     return mask, occ

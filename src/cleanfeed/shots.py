@@ -24,9 +24,14 @@ class ShotTracker:
         self.prev_hist = None
         self.prev_gray = None
 
-    def update(self, frame: np.ndarray) -> tuple[bool, tuple[float, float], float]:
-        """Returns (is_cut, (dx, dy) full-res translation from previous frame, phase response)."""
+    def update(self, frame: np.ndarray, full_size: tuple[int, int] | None = None
+               ) -> tuple[bool, tuple[float, float], float]:
+        """Returns (is_cut, (dx, dy) full-res translation from previous frame, phase response).
+
+        ``frame`` may be a downscaled copy; pass ``full_size`` (w, h) so the shift is in full-res px.
+        """
         thumb = cv2.resize(frame, THUMB, interpolation=cv2.INTER_AREA)
+        fw, fh = full_size or (frame.shape[1], frame.shape[0])
         hsv = cv2.cvtColor(thumb, cv2.COLOR_BGR2HSV)
         hist = cv2.calcHist([hsv], [0, 1], None, [30, 16], [0, 180, 0, 256])
         cv2.normalize(hist, hist, 1.0, 0.0, cv2.NORM_L1)
@@ -41,7 +46,6 @@ class ShotTracker:
             if not cut:
                 win = cv2.createHanningWindow(THUMB, cv2.CV_32F)
                 (sx, sy), resp = cv2.phaseCorrelate(self.prev_gray, gray, win)
-                sc = frame.shape[1] / THUMB[0]
-                shift = (sx * sc, sy * (frame.shape[0] / THUMB[1]))
+                shift = (sx * fw / THUMB[0], sy * fh / THUMB[1])
         self.prev_hist, self.prev_gray = hist, gray
         return cut, shift, float(resp)

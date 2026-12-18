@@ -54,20 +54,20 @@ class BoardModel:
         sigma = max(4.0, self.sigma_frac * frame.shape[1])
         num = cv2.GaussianBlur((sc * wc[..., None]).sum(0, keepdims=True), (0, 0), sigmaX=sigma, sigmaY=0.1)
         den = cv2.GaussianBlur(wc.sum(0, keepdims=True), (0, 0), sigmaX=sigma, sigmaY=0.1)[..., None]
-        sel = sc[white[core]]
-        glob = np.percentile(sel, 70, axis=0).astype(np.float32) if len(sel) > 50 else DEFAULT_BOARD_BGR
+        wcore = white[core]
+        n_white = int(wcore.sum())
+        glob = (sc[wcore].mean(axis=0).astype(np.float32) if n_white > 50 else DEFAULT_BOARD_BGR)
         conf = np.clip(den / (0.2 * max(1, core.stop - core.start)), 0, 1)
         horiz = conf * (num / np.maximum(den, 1e-6)) + (1 - conf) * glob[None, None, :]   # (1, W, 3)
         # per-row gain relative to the core, measured on white pixels, clamped to gentle shading
         gain = np.ones((rows, 1, 1), np.float32)
-        ref = float(np.median(lum[core][white[core]])) if white[core].sum() > 50 else None
-        if ref:
-            for r in range(rows):
-                m = white[r]
-                if m.sum() > 30:
-                    gain[r] = np.median(lum[r][m]) / ref
-            gain = np.clip(gain, 0.9, 1.03)
-            gain[:, 0, 0] = np.convolve(np.pad(gain[:, 0, 0], 1, mode="edge"), [0.25, 0.5, 0.25], "valid")
+        if n_white > 50:
+            ref = float(lum[core][wcore].mean())
+            cnt = white.sum(axis=1)
+            row_mean = (lum * white).sum(axis=1) / np.maximum(cnt, 1)
+            g_rows = np.where(cnt > 30, row_mean / ref, 1.0)
+            g_rows = np.clip(g_rows, 0.9, 1.03)
+            gain[:, 0, 0] = np.convolve(np.pad(g_rows, 1, mode="edge"), [0.25, 0.5, 0.25], "valid")
         field = (horiz * gain).astype(np.float32)
         field = cv2.GaussianBlur(field, (0, 0), sigmaX=2.0, sigmaY=0.1)
         if self.field is not None:
@@ -83,16 +83,14 @@ class BoardModel:
         inside = (src_x >= 0) & (src_x <= prev.shape[1] - 1)
         if inside.mean() < 0.5:
             return None
-        src_x = np.clip(src_x, 0, prev.shape[1] - 1)
-        out = np.empty((prev.shape[0], width, 3), np.float32)
-        for c in range(3):
-            for r in range(prev.shape[0]):
-                out[r, :, c] = np.interp(src_x, np.arange(prev.shape[1]), prev[r, :, c])
+        map_x = np.broadcast_to(np.clip(src_x, 0, prev.shape[1] - 1)[None, :], (prev.shape[0], width)).copy()
+        map_y = np.broadcast_to(np.arange(prev.shape[0], dtype=np.float32)[:, None], map_x.shape).copy()
+        out = cv2.remap(prev, map_x, map_y, cv2.INTER_LINEAR)
         return out
 
 
 def render(frame: np.ndarray, g: BoardGeometry, field: np.ndarray, keep: np.ndarray,
-           feather_frac: float = 0.08) -> tuple[np.ndarray, np.ndarray]:
+           feather_frac: float = 0.08, tile: int = 64) -> tuple[np.ndarray, np.ndarray]:
     """Composite the synthetic board into the band. Returns (output, edit_alpha uint8 0..255).
 
     Edit alpha ramps up over a short distance inside the band edges (so the board meets the glass
@@ -101,31 +99,37 @@ def render(frame: np.ndarray, g: BoardGeometry, field: np.ndarray, keep: np.ndar
     """
     h, w = frame.shape[:2]
     out = frame.copy()
-    if g.width <= 0:
-        return out, np.zeros((h, w), np.uint8)
-    y_lo = int(max(0, np.floor(g.board_top.min())))
-    y_hi = int(min(h, np.ceil(g.kick_top.max()) + 1))
-    if y_hi <= y_lo:
-        return out, np.zeros((h, w), np.uint8)
-    ys = np.arange(y_lo, y_hi, dtype=np.float32)[:, None]
-    top = g.board_top[None, :].astype(np.float32)
-    bot = g.kick_top[None, :].astype(np.float32)
-    # pixel row y covers [y-0.5, y+0.5]; coverage of [top, bot]
-    cov = np.clip(np.minimum(ys + 0.5, bot) - np.maximum(ys - 0.5, top), 0, 1)
-    ramp = np.maximum(1.0, feather_frac * (bot - top))
-    edge = np.clip(np.minimum(ys - top, bot - ys) / ramp, 0, 1)
-    alpha = cov * np.maximum(edge, 0.25 * (cov > 0)) * (keep[y_lo:y_hi, g.x0:g.x1] == 0)
-    # synthetic board via strip lookup
-    v = np.clip((ys - top) / np.maximum(bot - top, 1e-3), 0, 1) * field.shape[0] - 0.5
-    map_y = np.clip(v, 0, field.shape[0] - 1).astype(np.float32)
-    map_x = np.broadcast_to(np.arange(g.width, dtype=np.float32)[None, :], map_y.shape).copy()
-    synth = cv2.remap(field, map_x, map_y, cv2.INTER_LINEAR)
-    roi = out[y_lo:y_hi, g.x0:g.x1].astype(np.float32)
-    a = alpha[..., None]
-    blended = np.clip(np.round(a * synth + (1 - a) * roi), 0, 255).astype(np.uint8)
-    region = out[y_lo:y_hi, g.x0:g.x1]
-    sel = alpha > 0
-    region[sel] = blended[sel]
     alpha_full = np.zeros((h, w), np.uint8)
-    alpha_full[y_lo:y_hi, g.x0:g.x1] = np.round(alpha * 255).astype(np.uint8)
+    if g.width <= 0:
+        return out, alpha_full
+    top_all = g.board_top.astype(np.float32)
+    bot_all = g.kick_top.astype(np.float32)
+    rows = field.shape[0]
+    # Work in narrow column tiles so each tile's row range hugs the (curved) band.
+    for c0 in range(0, g.width, tile):
+        c1 = min(g.width, c0 + tile)
+        top, bot = top_all[None, c0:c1], bot_all[None, c0:c1]
+        y_lo = int(max(0, np.floor(top.min())))
+        y_hi = int(min(h, np.ceil(bot.max()) + 1))
+        if y_hi <= y_lo:
+            continue
+        x_lo, x_hi = g.x0 + c0, g.x0 + c1
+        ys = np.arange(y_lo, y_hi, dtype=np.float32)[:, None]
+        # pixel row y covers [y-0.5, y+0.5]; coverage of [top, bot]
+        cov = np.clip(np.minimum(ys + 0.5, bot) - np.maximum(ys - 0.5, top), 0, 1)
+        ramp = np.maximum(1.0, feather_frac * (bot - top))
+        edge = np.clip(np.minimum(ys - top, bot - ys) / ramp, 0, 1)
+        alpha = cov * np.maximum(edge, 0.25 * (cov > 0)) * (keep[y_lo:y_hi, x_lo:x_hi] == 0)
+        sel = alpha > 0
+        if not sel.any():
+            continue
+        # synthetic board via strip lookup
+        v = np.clip((ys - top) / np.maximum(bot - top, 1e-3), 0, 1) * rows - 0.5
+        map_y = np.clip(v, 0, rows - 1).astype(np.float32)
+        map_x = np.broadcast_to(np.arange(c0, c1, dtype=np.float32)[None, :], map_y.shape).copy()
+        synth = cv2.remap(field, map_x, map_y, cv2.INTER_LINEAR)
+        region = out[y_lo:y_hi, x_lo:x_hi]
+        a = alpha[sel][:, None]
+        region[sel] = np.clip(a * synth[sel] + (1 - a) * region[sel] + 0.5, 0, 255).astype(np.uint8)
+        alpha_full[y_lo:y_hi, x_lo:x_hi] = (alpha * 255 + 0.5).astype(np.uint8)
     return out, alpha_full

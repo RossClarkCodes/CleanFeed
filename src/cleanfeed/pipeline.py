@@ -6,9 +6,10 @@ import time
 
 import numpy as np
 
+from . import gpu
 from .api import FrameResult
-from .foreground import keep_mask
-from .geometry import BoardGeometry, detect_board
+from .foreground import keep_columns
+from .geometry import BoardGeometry, detect_board, downscale
 from .reconstruct import BoardModel, render
 from .shots import ShotTracker
 
@@ -23,7 +24,11 @@ class ClassicalPipeline:
     name = "classical"
 
     def __init__(self, det_width: int = 640, conf_on: float = 0.55, conf_hold: float = 0.4,
-                 geom_smooth: float = 0.5):
+                 geom_smooth: float = 0.5, device: str = "auto", debug_masks: bool = True):
+        self.device = ("cuda" if gpu.available() else "cpu") if device == "auto" else device
+        self.compositor = gpu.GpuCompositor() if self.device == "cuda" else None
+        self.debug_masks = debug_masks
+        self.name = f"classical-{self.device}"
         self.det_width = det_width
         self.conf_on = conf_on
         self.conf_hold = conf_hold
@@ -42,7 +47,8 @@ class ClassicalPipeline:
     def process(self, frame: np.ndarray) -> FrameResult:
         t = {}
         t0 = time.perf_counter()
-        cut, (dx, dy), _ = self.shots.update(frame)
+        small = downscale(frame, self.det_width)
+        cut, (dx, dy), _ = self.shots.update(small, (frame.shape[1], frame.shape[0]))
         t["shot"] = (time.perf_counter() - t0) * 1e3
         if cut:
             self.model.reset()
@@ -50,7 +56,7 @@ class ClassicalPipeline:
             self.editing = False
 
         t1 = time.perf_counter()
-        g = detect_board(frame, self.det_width)
+        g = detect_board(frame, self.det_width, small=small)
         t["geometry"] = (time.perf_counter() - t1) * 1e3
         conf = g.confidence if g is not None else 0.0
         threshold = self.conf_hold if self.editing else self.conf_on
@@ -65,23 +71,40 @@ class ClassicalPipeline:
             g = self._temporal_blend(g, self.prev_geom, dx, dy, frame.shape[1])
 
         t2 = time.perf_counter()
-        keep, occ = keep_mask(frame, g)
+        keep_cols, occ = keep_columns(frame, g)
         t["foreground"] = (time.perf_counter() - t2) * 1e3
 
         t3 = time.perf_counter()
-        field = self.model.update(frame, g, keep_cols=keep[0] > 0, shift_x=dx)
-        out, alpha = render(frame, g, field, keep)
-        t["reconstruct"] = (time.perf_counter() - t3) * 1e3
+        field = self.model.update(frame, g, keep_cols=keep_cols, shift_x=dx)
+        t["board_model"] = (time.perf_counter() - t3) * 1e3
+        t4 = time.perf_counter()
+        if self.compositor is not None:
+            fg_gpu = self.compositor.upload(frame)
+            t["upload"] = (time.perf_counter() - t4) * 1e3
+            t5 = time.perf_counter()
+            out_gpu, _ = self.compositor.composite(fg_gpu, g.x0, g.board_top, g.kick_top, field, keep_cols)
+            t["composite"] = (time.perf_counter() - t5) * 1e3
+            t6 = time.perf_counter()
+            out = self.compositor.download(out_gpu)
+            t["download"] = (time.perf_counter() - t6) * 1e3
+        else:
+            keep = np.zeros(frame.shape[:2], np.uint8)
+            keep[:, keep_cols] = 255
+            out, _ = render(frame, g, field, keep)
+            t["composite"] = (time.perf_counter() - t4) * 1e3
 
         self.prev_geom = g
         self.editing = True
         t["total"] = (time.perf_counter() - t0) * 1e3
-        board = g.band_mask(frame.shape[:2])
-        fg = (keep > 0) & (board > 0)
+        board = fg = None
+        if self.debug_masks:
+            board = g.band_mask(frame.shape[:2])
+            fg = board.copy()
+            fg[:, ~keep_cols] = 0
         return FrameResult(
-            output=out, edited=True, confidence=conf, board_mask=board,
-            foreground_mask=fg.astype(np.uint8) * 255, shot_cut=cut, timings_ms=t,
-            debug={"geometry": g, "occluded_cols": occ, "edit_alpha": alpha, "shift": (dx, dy)},
+            output=out, edited=True, confidence=conf, board_mask=board, foreground_mask=fg,
+            shot_cut=cut, timings_ms=t,
+            debug={"geometry": g, "occluded_cols": occ, "keep_cols": keep_cols, "shift": (dx, dy)},
         )
 
     def _temporal_blend(self, g: BoardGeometry, prev: BoardGeometry, dx: float, dy: float,
@@ -104,5 +127,5 @@ class ClassicalPipeline:
         return out
 
 
-def build_default() -> ClassicalPipeline:
-    return ClassicalPipeline()
+def build_default(device: str = "auto", debug_masks: bool = True) -> ClassicalPipeline:
+    return ClassicalPipeline(device=device, debug_masks=debug_masks)

@@ -42,11 +42,19 @@ class BoardGeometry:
         mask = np.zeros((h, w), np.uint8)
         if self.width <= 0:
             return mask
-        ys = np.arange(h, dtype=np.float32)[:, None]
-        top = (self.board_top - pad_top)[None, :]
-        bot = (self.kick_top + pad_bottom)[None, :]
-        inside = (ys >= top) & (ys < bot)
-        mask[:, self.x0:self.x1] = inside.astype(np.uint8) * 255
+        top_all = self.board_top - pad_top
+        bot_all = self.kick_top + pad_bottom
+        for c0 in range(0, self.width, 64):
+            c1 = min(self.width, c0 + 64)
+            top, bot = top_all[None, c0:c1], bot_all[None, c0:c1]
+            y_lo = int(max(0, np.floor(top.min())))
+            y_hi = int(min(h, np.ceil(bot.max()) + 1))
+            if y_hi <= y_lo:
+                continue
+            ys = np.arange(y_lo, y_hi, dtype=np.float64)[:, None]
+            # a pixel belongs to the band if any part of it is covered (matches render's alpha > 0)
+            inside = (ys + 0.5 > top) & (ys - 0.5 < bot)
+            mask[y_lo:y_hi, self.x0 + c0:self.x0 + c1] = inside.astype(np.uint8) * 255
         return mask
 
     def shifted(self, dx: float, dy: float, scale: float = 1.0, cx: float = 0.0, cy: float = 0.0,
@@ -124,10 +132,12 @@ def detect_kickplate(small: np.ndarray, min_width_frac: float = 0.06) -> dict | 
     order = sorted(cands, key=lambda i: -stats[i][2])
     taken = np.zeros(w, bool)
     for idx, i in enumerate(order):
-        comp = labels == i
-        cols = np.where(comp.any(axis=0))[0]
-        rows_top = np.argmax(comp[:, cols], axis=0)
-        rows_bot = h - 1 - np.argmax(comp[::-1, cols], axis=0)
+        bx, by, bw, bh = stats[i][:4]
+        comp = labels[by:by + bh, bx:bx + bw] == i        # bounding-box crop only
+        lc = np.where(comp.any(axis=0))[0]
+        cols = lc + bx
+        rows_top = np.argmax(comp[:, lc], axis=0) + by
+        rows_bot = by + bh - 1 - np.argmax(comp[::-1, lc], axis=0)
         if idx > 0:
             if taken[cols].mean() > 0.2:
                 continue
@@ -161,7 +171,7 @@ def detect_kickplate(small: np.ndarray, min_width_frac: float = 0.06) -> dict | 
             "mask": ym}
 
 
-def robust_polyfit(x: np.ndarray, y: np.ndarray, deg: int, iters: int = 6, w0: np.ndarray | None = None
+def robust_polyfit(x: np.ndarray, y: np.ndarray, deg: int, iters: int = 4, w0: np.ndarray | None = None
                    ) -> np.ndarray:
     """Huber-IRLS polynomial fit; returns fitted values at x."""
     xn = (x - x.mean()) / max(1e-6, x.std())
@@ -181,7 +191,14 @@ def robust_polyfit(x: np.ndarray, y: np.ndarray, deg: int, iters: int = 6, w0: n
 
 
 def kick_thickness(kp: dict) -> np.ndarray:
-    """Smooth per-column kick-plate thickness (small px) from evidence columns."""
+    """Smooth per-column kick-plate thickness (small px) from evidence columns (cached in kp)."""
+    if "thick" in kp:
+        return kp["thick"]
+    kp["thick"] = _kick_thickness(kp)
+    return kp["thick"]
+
+
+def _kick_thickness(kp: dict) -> np.ndarray:
     meas = kp["bottom"] - kp["top"] + 1
     xs = np.arange(len(meas), dtype=np.float64)
     ev = kp["evidence"]
@@ -218,8 +235,10 @@ def estimate_board_height(small: np.ndarray, kp: dict, r_min: float = 0.8, r_max
     samp[ys < 0] = np.nan
     ev = kp["evidence"]
     cols = samp[:, ev] if ev.sum() >= 8 else samp
-    prof = np.nanmedian(cols, axis=1)
-    prof = np.nan_to_num(prof, nan=-1e9)
+    cols = cols[:, ::3]                       # the consensus needs a sample of columns, not all
+    valid = ~np.isnan(cols)
+    prof = np.median(np.where(valid, cols, 0.0), axis=1)   # off-frame samples vote "no edge"
+    prof[valid.mean(axis=1) < 0.5] = -1e9
     prof_s = _smooth1d(prof, 1.0)
     k = int(np.argmax(prof_s))
     r_star = float(rs[k])
@@ -241,11 +260,17 @@ def estimate_board_height(small: np.ndarray, kp: dict, r_min: float = 0.8, r_max
     return r_fit * thick
 
 
-def detect_board(frame: np.ndarray, det_width: int = 640) -> BoardGeometry | None:
+def downscale(frame: np.ndarray, det_width: int = 640) -> np.ndarray:
+    h, w = frame.shape[:2]
+    return cv2.resize(frame, (det_width, max(1, round(h * det_width / w))), interpolation=cv2.INTER_AREA)
+
+
+def detect_board(frame: np.ndarray, det_width: int = 640, small: np.ndarray | None = None) -> BoardGeometry | None:
     """Detect the far-board band in a full-res BGR frame. None when no plausible board is visible."""
     h, w = frame.shape[:2]
     s = det_width / w
-    small = cv2.resize(frame, (det_width, max(1, round(h * s))), interpolation=cv2.INTER_AREA)
+    if small is None:
+        small = downscale(frame, det_width)
     kp = detect_kickplate(small)
     if kp is None:
         return None

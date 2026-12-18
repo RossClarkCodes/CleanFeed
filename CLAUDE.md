@@ -3,10 +3,11 @@
 Local, real-time removal of dasher-board advertising from hockey broadcasts: ads become a natural white board; players, sticks, puck, officials, netting and glass stay untouched. Precision CV + compositing, not generative video.
 
 ## Commands
-- Setup: `py -3.12 -m venv .venv; .\.venv\Scripts\python.exe -m pip install uv; .\.venv\Scripts\python.exe -m uv pip sync requirements.lock; .\.venv\Scripts\python.exe -m uv pip install --no-deps -e .`
+- Setup (CPU-only, what CI uses): `py -3.12 -m venv .venv; .\.venv\Scripts\python.exe -m pip install uv; .\.venv\Scripts\python.exe -m uv pip sync requirements.lock; .\.venv\Scripts\python.exe -m uv pip install --no-deps -e .`
+- Setup (GPU, this laptop): same but `uv pip sync requirements-gpu.lock --index-strategy unsafe-best-match` (PyTorch 2.11 + CUDA 12.8).
 - Verify (what CI runs, must exit 0 before any commit): `.\.venv\Scripts\python.exe scripts/check.py`
 - GPU benchmark (never part of CI): `.\.venv\Scripts\python.exe bench/run_bench.py`
-- Add a dependency: edit `pyproject.toml`, then `uv pip compile pyproject.toml --extra dev --generate-hashes -o requirements.lock`.
+- Add a dependency: edit `pyproject.toml`, re-run the `uv pip compile` command recorded at the top of each lock file.
 
 ## Rules (and why)
 - Altering a gameplay pixel is worse than leaving an ad visible. When confidence is low, pass the original frame through unchanged.
