@@ -1,6 +1,6 @@
 # CleanFeed V0.1 acceptance thresholds.
-# STATUS: PROPOSED (awaiting owner approval). Once approved, this file and tests/acceptance/
-# are protected by deny rules and may only be changed by the project owner.
+# STATUS: APPROVED by the project owner on 2026-12-18. This file and tests/acceptance/
+# are protected (deny rules + hash manifest checked by scripts/check.py); only the owner may change them.
 #
 # Pixel differences are max-over-BGR-channels absolute differences on 8-bit frames, measured on
 # lossless (uncompressed) synthetic sequences unless stated otherwise.

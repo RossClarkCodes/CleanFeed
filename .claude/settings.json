@@ -14,7 +14,11 @@
       "PowerShell(git reset --hard*)",
       "PowerShell(git clean*)",
       "PowerShell(git push*)",
-      "PowerShell(gh pr merge*)"
+      "PowerShell(gh pr merge*)",
+      "Edit(/acceptance.toml)",
+      "Write(/acceptance.toml)",
+      "Edit(/.claude/protected.sha256)",
+      "Write(/.claude/protected.sha256)"
     ]
   },
   "hooks": {
