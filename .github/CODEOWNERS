@@ -1,0 +1,8 @@
+# Verification infrastructure: owner review required (set the handle when the GitHub repo exists)
+/acceptance.toml        @OWNER
+/tests/acceptance/      @OWNER
+/scripts/check.py       @OWNER
+/.claude/               @OWNER
+/.github/               @OWNER
+/pyproject.toml         @OWNER
+/requirements.lock      @OWNER

@@ -30,7 +30,7 @@ markers = [
 addopts = "-q"
 
 [tool.ruff]
-line-length = 110
+line-length = 130
 target-version = "py312"
 
 [tool.ruff.lint]

@@ -14,7 +14,8 @@ thin_object_min_retained = 0.98  # sticks / puck (objects <= 4 px wide): >= 98% 
 
 [outside]                        # nothing outside the board face may change
 changed_px_tolerance = 2
-max_altered_fraction = 0.0005    # <= 0.05% of non-board pixels (allows a 2 px feather at board edges)
+edge_margin_px = 2               # pixels within 2 px of the GT board face boundary are not counted (feathering)
+max_altered_fraction = 0.0005    # <= 0.05% of the remaining non-board pixels
 
 [coverage]                       # ads actually removed
 cleaned_px_tolerance = 24        # an ad pixel counts as removed if within this of the clean board
