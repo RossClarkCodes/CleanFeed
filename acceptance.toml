@@ -1,0 +1,46 @@
+# CleanFeed V0.1 acceptance thresholds.
+# STATUS: PROPOSED (awaiting owner approval). Once approved, this file and tests/acceptance/
+# are protected by deny rules and may only be changed by the project owner.
+#
+# Pixel differences are max-over-BGR-channels absolute differences on 8-bit frames, measured on
+# lossless (uncompressed) synthetic sequences unless stated otherwise.
+# "Authorized region" = ground-truth board face (the advertising surface), excluding foreground.
+
+[foreground]                     # gameplay integrity: the critical failure class
+changed_px_tolerance = 6         # a foreground pixel counts as "altered" if it moved more than this
+max_altered_fraction = 0.002     # <= 0.2% of all foreground pixels altered, over the whole sequence
+max_altered_fraction_per_object = 0.02  # no single player/stick/puck may lose more than 2% of its pixels in any frame
+thin_object_min_retained = 0.98  # sticks / puck (objects <= 4 px wide): >= 98% of pixels unaltered
+
+[outside]                        # nothing outside the board face may change
+changed_px_tolerance = 2
+max_altered_fraction = 0.0005    # <= 0.05% of non-board pixels (allows a 2 px feather at board edges)
+
+[coverage]                       # ads actually removed
+cleaned_px_tolerance = 24        # an ad pixel counts as removed if within this of the clean board
+min_cleaned_fraction = 0.97      # >= 97% of visible ad pixels removed (wide-camera frames, after lock-on)
+
+[board_fidelity]                 # reconstructed board looks like the real board
+min_psnr_db = 30.0               # PSNR vs clean ground truth on visible board face
+
+[temporal]
+max_mean_flicker = 1.0           # mean |d(out)/dt - d(clean)/dt| on visible board face, 8-bit levels
+max_p99_flicker = 10.0
+max_lock_on_frames = 6           # wide shot: full coverage within 6 frames (100 ms @ 60 fps) of a cut
+
+[fallback]                       # uncertainty must never corrupt the picture
+non_rink_max_changed_px = 0      # close-ups / crowd / non-rink shots pass through bit-exact
+max_stale_geometry_frames = 0    # after a cut, no frame may be edited using the previous shot's geometry
+
+[real_footage]                   # hand-annotated frames from real broadcasts (needs footage)
+min_cleaned_fraction = 0.90
+max_foreground_altered_fraction = 0.005
+min_board_iou = 0.90             # detected board face vs annotated board face
+
+[performance]                    # GPU benchmark, tracked separately from CI (CI is CPU-only)
+target_resolution = [1920, 1080]
+target_fps = 60
+p95_frame_ms = 16.67
+max_added_latency_ms = 100
+max_vram_gb = 6.0                # leaves headroom on the 8 GB target GPU
+max_av_offset_ms = 17            # audio stays within one frame of video

@@ -1,0 +1,22 @@
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+# footage and generated outputs are large; only small reference stills are committed
+data/footage/
+data/synthetic/
+out/
+bench/results/*.raw
+*.mp4
+*.mkv
+*.mov
+*.onnx
+*.engine
+.env
+.env.*
+.claude/settings.local.json
+# broadcast stills/footage are not ours to publish: keep them out of git
+data/reference/*.jpg
+data/reference/*.png

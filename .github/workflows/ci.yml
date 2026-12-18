@@ -1,0 +1,24 @@
+name: ci
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  check:
+    # CPU-only runner: validates correctness and synthetic-data quality, NOT GPU performance.
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install (locked, hashed)
+        run: |
+          python -m venv .venv
+          .\.venv\Scripts\python.exe -m pip install uv
+          .\.venv\Scripts\python.exe -m uv pip sync requirements.lock --python .\.venv\Scripts\python.exe
+          .\.venv\Scripts\python.exe -m uv pip install --no-deps -e . --python .\.venv\Scripts\python.exe
+      - name: Check
+        run: .\.venv\Scripts\python.exe scripts/check.py
