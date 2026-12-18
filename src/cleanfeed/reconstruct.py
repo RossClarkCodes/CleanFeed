@@ -38,9 +38,18 @@ class BoardModel:
         self.field = None
 
     def update(self, frame, g: BoardGeometry, keep_cols: np.ndarray | None = None,
-               shift_x: float = 0.0) -> np.ndarray:
-        """``frame``: BGR numpy array or a frame accessor with sample_strip (cleanfeed.frames)."""
-        strip = sample_strip(frame, g) if isinstance(frame, np.ndarray) else frame.sample_strip(g, STRIP_ROWS)
+               shift_x: float = 0.0, strip: np.ndarray | None = None) -> np.ndarray:
+        """``frame``: BGR numpy array or a frame accessor with sample_strip (cleanfeed.frames).
+
+        ``strip``: optional precomputed (k*STRIP_ROWS, W, 3) strip; it is box-averaged down.
+        """
+        if strip is not None and strip.shape[0] % STRIP_ROWS == 0:
+            k = strip.shape[0] // STRIP_ROWS
+            strip = strip.reshape(STRIP_ROWS, k, strip.shape[1], 3).mean(axis=1)
+        elif isinstance(frame, np.ndarray):
+            strip = sample_strip(frame, g)
+        else:
+            strip = frame.sample_strip(g, STRIP_ROWS)
         width = frame.shape[1] if isinstance(frame, np.ndarray) else frame.width
         rows = strip.shape[0]
         hsv = cv2.cvtColor(np.clip(strip, 0, 255).astype(np.uint8), cv2.COLOR_BGR2HSV)
@@ -91,8 +100,17 @@ class BoardModel:
         return out
 
 
+def smoothstep(e0: float, e1: float, x):
+    t = np.clip((x - e0) / (e1 - e0), 0.0, 1.0)
+    return t * t * (3 - 2 * t)
+
+
+DIFF_LO, DIFF_HI = 4.0, 12.0   # pixels already within ~4 levels of clean board are left untouched
+
+
 def render(frame: np.ndarray, g: BoardGeometry, field: np.ndarray, keep: np.ndarray,
-           feather_frac: float = 0.08, tile: int = 64) -> tuple[np.ndarray, np.ndarray]:
+           feather_frac: float = 0.08, tile: int = 64, fg_strip: np.ndarray | None = None
+           ) -> tuple[np.ndarray, np.ndarray]:
     """Composite the synthetic board into the band. Returns (output, edit_alpha uint8 0..255).
 
     Edit alpha ramps up over a short distance inside the band edges (so the board meets the glass
@@ -122,15 +140,22 @@ def render(frame: np.ndarray, g: BoardGeometry, field: np.ndarray, keep: np.ndar
         ramp = np.maximum(1.0, feather_frac * (bot - top))
         edge = np.clip(np.minimum(ys - top, bot - ys) / ramp, 0, 1)
         alpha = cov * np.maximum(edge, 0.25 * (cov > 0)) * (keep[y_lo:y_hi, x_lo:x_hi] == 0)
-        sel = alpha > 0
-        if not sel.any():
+        vn = np.clip((ys - top) / np.maximum(bot - top, 1e-3), 0, 1)
+        if fg_strip is not None:
+            fr = np.minimum((vn * fg_strip.shape[0]).astype(np.int32), fg_strip.shape[0] - 1)
+            alpha = alpha * ~fg_strip[fr, np.arange(c0, c1)[None, :]]
+        if not (alpha > 0).any():
             continue
         # synthetic board via strip lookup
-        v = np.clip((ys - top) / np.maximum(bot - top, 1e-3), 0, 1) * rows - 0.5
-        map_y = np.clip(v, 0, rows - 1).astype(np.float32)
+        map_y = np.clip(vn * rows - 0.5, 0, rows - 1).astype(np.float32)
         map_x = np.broadcast_to(np.arange(c0, c1, dtype=np.float32)[None, :], map_y.shape).copy()
         synth = cv2.remap(field, map_x, map_y, cv2.INTER_LINEAR)
         region = out[y_lo:y_hi, x_lo:x_hi]
+        diff = np.abs(region.astype(np.float32) - synth).max(axis=2)
+        alpha = alpha * smoothstep(DIFF_LO, DIFF_HI, diff)
+        sel = alpha > 0
+        if not sel.any():
+            continue
         a = alpha[sel][:, None]
         region[sel] = np.clip(a * synth[sel] + (1 - a) * region[sel] + 0.5, 0, 255).astype(np.uint8)
         alpha_full[y_lo:y_hi, x_lo:x_hi] = (alpha * 255 + 0.5).astype(np.uint8)

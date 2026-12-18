@@ -56,7 +56,8 @@ class GpuCompositor:
 
     def composite(self, frame_gpu: torch.Tensor, x0: int, board_top: np.ndarray, kick_top: np.ndarray,
                   field: np.ndarray, keep_cols: np.ndarray, keep_px: torch.Tensor | None = None,
-                  feather_frac: float = 0.08, rgb: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
+                  feather_frac: float = 0.08, rgb: bool = False, fg_strip: np.ndarray | None = None
+                  ) -> tuple[torch.Tensor, torch.Tensor]:
         """Returns (output uint8 HxWx3, alpha float HxW) on the GPU.
 
         ``field`` is BGR (OpenCV convention); pass ``rgb=True`` when the frame tensor is RGB.
@@ -87,12 +88,20 @@ class GpuCompositor:
         # synthetic board: sample the (rows, width, 3) field at v = (y-top)/(bot-top)
         rows = field.shape[0]
         fld = torch.as_tensor(np.ascontiguousarray(field), device=self.dev, dtype=torch.float32).permute(2, 0, 1)[None]  # 1,3,R,W
-        v = ((ys - top) / (bot - top).clamp(min=1e-3)).clamp(0, 1) * rows - 0.5
+        vn = ((ys - top) / (bot - top).clamp(min=1e-3)).clamp(0, 1)
+        if fg_strip is not None:
+            fs = torch.as_tensor(fg_strip, device=self.dev)
+            fr = (vn * fs.shape[0]).long().clamp(max=fs.shape[0] - 1)
+            alpha = alpha * (~fs[fr, torch.arange(width, device=self.dev)[None, :]]).float()
+        v = vn * rows - 0.5
         gy = (v.clamp(0, rows - 1) / max(rows - 1, 1)) * 2 - 1
         gx = (torch.arange(width, device=self.dev, dtype=torch.float32) / max(width - 1, 1)) * 2 - 1
         grid = torch.stack(torch.broadcast_tensors(gx[None, :], gy), dim=-1)[None]          # 1,Hr,W,2
         synth = F.grid_sample(fld, grid, mode="bilinear", align_corners=True)[0].permute(1, 2, 0)  # Hr,W,3
         roi = out[y_lo:y_hi, x0:x0 + width].float()
+        diff = (roi - synth).abs().amax(dim=2)
+        t = ((diff - 4.0) / 8.0).clamp(0, 1)                 # same smoothstep(4, 12) as the CPU path
+        alpha = alpha * t * t * (3 - 2 * t)
         a = alpha[..., None]
         blended = (a * synth + (1 - a) * roi + 0.5).clamp(0, 255).to(torch.uint8)
         sel = (alpha > 0)[..., None]

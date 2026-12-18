@@ -23,7 +23,8 @@ Model
 Ground truth per frame (``SynthFrame``)
 ---------------------------------------
 ``frame_ads`` (pipeline input), ``frame_clean`` (ideal output: clean board + identical
-foreground), ``board_mask`` (board face coverage > 0.5, *including* pixels hidden by foreground),
+foreground), ``board_mask`` (board face coverage > 0.5, *including* pixels hidden by foreground,
+plus any pixel where motion blur smears ad content past that edge),
 ``ad_mask`` (pixels where the ad render differs from the clean render before foreground is
 composited, so it also includes ad pixels hidden by foreground), ``fg_alpha`` (accumulated
 foreground alpha), ``fg_mask`` (fg_alpha > 0.02), ``fg_instances`` (uint16 id of the top-most
@@ -49,7 +50,7 @@ FG_ALPHA_THRESHOLD = 0.02
 THIN_KINDS = frozenset({"stick", "puck", "glass_stanchion"})
 
 # ----------------------------------------------------------------------------- palette (BGR)
-BOARD_ALBEDO = (221, 227, 231)
+BOARD_ALBEDO = (204, 211, 215)  # vertical face: greyer than the ice (reference ~180-215)
 RAIL_RED = (42, 36, 170)
 KICK_YELLOW = (44, 190, 224)
 ICE_NEAR_BOARDS = (228, 224, 218)
@@ -62,7 +63,7 @@ STANCHION_COL = (198, 201, 199)
 # Board-relative vertical layout, in units of the board-face height (v = 0 top, 1 bottom).
 V_GLASS_TOP = -1.95
 V_RAIL_TOP = -0.16
-V_KICK_END = 1.13
+V_KICK_END = 1.25  # kick plate ~25% of the white face height (reference still)
 
 # Invented words only (never real brands).
 AD_WORDS = (
@@ -1154,7 +1155,7 @@ class SyntheticBroadcast:
             acc, inst, objects = composite_sprites(ads, clean, sprites)
             yield SynthFrame(
                 index=g, frame_ads=ads, frame_clean=clean,
-                board_mask=((cov > 0.5) * 255).astype(np.uint8), ad_mask=(ad_mask * 255).astype(np.uint8),
+                board_mask=(((cov > 0.5) | ad_mask) * 255).astype(np.uint8), ad_mask=(ad_mask * 255).astype(np.uint8),
                 fg_mask=((acc > FG_ALPHA_THRESHOLD) * 255).astype(np.uint8), fg_alpha=acc, fg_instances=inst,
                 objects=objects, shot_id=shot_id, shot_type="wide", is_cut=(f == 0 and shot_id > 0),
                 frame_in_shot=f, homography=Hm,

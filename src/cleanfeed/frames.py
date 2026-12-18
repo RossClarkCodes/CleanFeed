@@ -59,6 +59,10 @@ class GpuFrame:
         return self.rgb[yy, xx].flip(-1).cpu().numpy()
 
     def sample_strip(self, g: BoardGeometry, rows: int) -> np.ndarray:
+        return self.sample_strip_t(g, rows).permute(1, 2, 0).cpu().numpy()
+
+    def sample_strip_t(self, g: BoardGeometry, rows: int):
+        """(3, rows, W) float32 BGR CUDA tensor."""
         t = self._torch
         dev = self.rgb.device
         v = (t.arange(rows, device=dev, dtype=t.float32) + 0.5) / rows
@@ -71,4 +75,4 @@ class GpuFrame:
         grid = t.stack([gx, gy], -1)[None]
         img = self.rgb.permute(2, 0, 1)[None].float()
         s = self._F.grid_sample(img, grid, mode="bilinear", padding_mode="border", align_corners=True)
-        return s[0].permute(1, 2, 0).flip(-1).cpu().numpy()             # (rows, W, 3) float32 BGR
+        return s[0].flip(0).contiguous()                                 # RGB -> BGR channel order
