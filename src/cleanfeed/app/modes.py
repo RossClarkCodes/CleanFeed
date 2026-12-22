@@ -33,3 +33,17 @@ def build_pipeline(mode: Quality, device: str = "auto", debug_masks: bool = Fals
 def apply_mode(pipe, mode: Quality) -> None:
     for key, value in pipeline_settings(mode).items():
         setattr(pipe, key, value)
+
+
+def ice_for_source(path: str | None, auto_ice: bool):
+    """Create an independent tracker for this playback or export session."""
+    from ..profiles import load_registered
+
+    if not path:
+        return None
+    registered = load_registered(path)
+    if registered is not None or not auto_ice:
+        return registered
+    from ..auto_ice import AutoIce
+
+    return AutoIce()

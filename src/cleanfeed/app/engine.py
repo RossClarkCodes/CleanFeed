@@ -26,9 +26,9 @@ import numpy as np
 
 from .audio import WallClock, make_clock
 from .compose import compose_sbs_np, compose_sbs_torch, edit_overlay_rgba
-from .modes import Quality, View, apply_mode, build_pipeline
+from .modes import Quality, View, apply_mode, build_pipeline, ice_for_source
 from .scheduler import Frame, FrameScheduler, RollingWindow, should_skip_processing
-from .sources import FileSource
+from .sources import FileReader, FileSource
 
 DECODE_QUEUE = 2
 PROCESSED_QUEUE = 2
@@ -82,10 +82,16 @@ class PlaybackEngine:
         self.proc_q: queue.Queue[Frame] = queue.Queue(PROCESSED_QUEUE)
         self.ready_q: queue.Queue[Frame] = queue.Queue(READY_QUEUE)
         self.gen = 0
-        self._eos: dict[int, float] = {}            # generation -> last pts decoded
+        self._eos: dict[int, float] = {}            # ordered marker after the last prepared frame
+        self._pending_play = False
+        self._first_ready = None
+        self._muted = False
+        self.software_decode = False
+        self.rendered = False
         self._shutdown = threading.Event()
         # settings, read by the workers on every frame
         self.cleanfeed_on = True
+        self.auto_ice = False
         self.view = View.PROCESSED
         self.peek = False
         self.mode = Quality.QUALITY
@@ -121,13 +127,23 @@ class PlaybackEngine:
         self.log: list[dict] | None = None          # set to a list to record every present (measurements)
 
     # ---------------------------------------------------------------------------------- lifecycle
-    def open(self, path: str) -> FileSource:
+    def open(self, path: str, *, rendered: bool = False) -> FileSource:
         src = FileSource(path)                       # raises SourceError with a calm message
         self.gen += 1                                # stop the old decoder before switching source
         self.clock.close()
         self.source = src
+        self.rendered = rendered
+        self.software_decode = False
+        self.auto_ice = False
+        self._est_proc_s = src.frame_duration
         self.scheduler = FrameScheduler(src.frame_duration)
+        # Smooth decode bursts on finished exports. Cap the ready images held
+        # here at 12 frames or ~48 MiB, keeping at least the normal three.
+        frame_bytes = max(1, getattr(src, "width", 0) * getattr(src, "height", 0) * 3)
+        self._depth = max(SCHEDULER_DEPTH, min(12, (48 << 20) // frame_bytes)) if rendered else SCHEDULER_DEPTH
         self.clock = make_clock(path, src.has_audio, self.enable_audio)
+        if self._muted:
+            self.clock.set_muted(True)
         self.proc_skipped = self.prep_dropped = self._counted_drops = 0
         for w in (self.win_proc_ms, self.win_prep_ms, self.win_processed, self.win_presented, self.win_e2e,
                   self.win_offset, self.win_dropped):
@@ -146,7 +162,20 @@ class PlaybackEngine:
     # --------------------------------------------------------------------------------- transport
     @property
     def playing(self) -> bool:
-        return bool(getattr(self.clock, "playing", False))
+        return self._pending_play or bool(self.clock.playing)
+
+    @property
+    def buffering(self) -> bool:
+        return self._pending_play
+
+    def set_muted(self, muted: bool) -> None:
+        self._muted = muted
+        self.clock.set_muted(muted)
+
+    def display_position(self) -> float:
+        if self.current is not None and self.current.generation == self.gen:
+            return self.current.pts
+        return self.position()
 
     @property
     def duration(self) -> float:
@@ -161,10 +190,12 @@ class PlaybackEngine:
         if self.finished:
             self.seek(0.0, playing=True)
             return
-        self._resume_t = time.perf_counter()
-        self.clock.play()
+        if not self.playing:
+            self._pending_play = True
+            self._first_ready = None
 
     def pause(self) -> None:
+        self._pending_play = False
         self.clock.pause()
 
     def toggle_play(self) -> None:
@@ -176,26 +207,40 @@ class PlaybackEngine:
             return
         playing = self.playing if playing is None else playing
         fps = float(self.source.fps)
-        last = max(0.0, (self.duration or 0.0) - 1.0 / fps)
+        count = getattr(self.source, "frames", None) or round(self.duration * fps)
+        last = max(0, count - 1) / fps
         t = round(min(max(0.0, t), last) * fps) / fps
         self.gen += 1
         for q in (self.decode_q, self.proc_q, self.ready_q):
             _drain(q)
         self.scheduler.clear()
+        self._eos.clear()
         self.finished = False
+        self.decode_error = None
         self._resume_t = time.perf_counter()
-        self.clock.start(t, playing)
+        # Start audio decoding immediately but hold the sample clock until video
+        # is ready. Engine and decoder warmup can exceed the entire first play.
+        self._pending_play = playing
+        self._first_ready = None
+        self.clock.start(t, False)
         threading.Thread(target=self._decode_loop, args=(self.gen, self.source, t), daemon=True,
                          name=f"cleanfeed-decode-{self.gen}").start()
 
     def refresh(self) -> None:
         """Re-decode the frame on screen (e.g. view or CleanFeed changed while paused)."""
         if self.source is not None:
-            self.seek(self.current.pts if self.current else self.position())
+            self.seek(self.display_position())
+
+    def set_auto_ice(self, enabled: bool) -> None:
+        """Flush frames prepared under the previous discovery setting."""
+        if self.source is None or self.auto_ice == enabled:
+            return
+        self.auto_ice = enabled
+        self.refresh()
 
     # ------------------------------------------------------------------------------------ workers
     def wanted_content(self, has_result: bool) -> str:
-        if self.peek or self.view == View.ORIGINAL:
+        if self.rendered or self.peek or self.view == View.ORIGINAL:
             return View.ORIGINAL
         if self.view == View.SIDE_BY_SIDE:
             return View.SIDE_BY_SIDE
@@ -206,9 +251,11 @@ class PlaybackEngine:
         if gen != self.gen:
             return
         alive = lambda: gen == self.gen and not self._shutdown.is_set()  # noqa: E731
-        last_pts, reader = start, None
+        last_pts, reader = None, None
+        software = self.software_decode
+        resident = self.resident and not software
         try:
-            if self.resident:
+            if resident:
                 from ..gpu_video import GpuVideoReader
 
                 fps = float(source.fps)
@@ -216,26 +263,40 @@ class PlaybackEngine:
                 reader = GpuVideoReader(source.path, start_frame=first)
                 frames = ((first + i, (first + i) / fps, f) for i, f in enumerate(reader))
             else:
-                reader = source.open(start)
+                reader = FileReader(source.path, start, hwaccel=False) if software else source.open(start)
                 frames = iter(reader)
             for idx, pts, data in frames:
                 if not alive():
                     break
                 item = Frame(idx, pts, data, t_decoded=time.perf_counter(), generation=gen)
+                item.meta["resident"] = resident
                 last_pts = pts
                 if not _put(self.decode_q, item, alive):
                     break
-            else:
-                self._eos[gen] = last_pts
+            if last_pts is None and alive():
+                raise RuntimeError("Decoder returned no video frames.")
         except Exception:
-            self.decode_error = traceback.format_exc()
-            self._eos[gen] = last_pts
+            if alive():
+                # Some valid stream profiles cannot be opened by the hardware
+                # decoder. Only retry at the original seek point, before yielding
+                # anything. Keep this choice for subsequent seeks in this file.
+                if not software and last_pts is None and (resident or self.device != "cpu"):
+                    self.software_decode = True
+                else:
+                    self.decode_error = traceback.format_exc()
         finally:
             if reader is not None:
                 try:
                     reader.close()
                 except Exception:
                     pass
+            if alive() and not software and self.software_decode:
+                self._decode_loop(gen, source, start)
+            elif alive():
+                # A queue can be empty while its worker is still busy.
+                # Send the end marker through both workers in source order.
+                _put(self.decode_q, Frame(-1, start if last_pts is None else last_pts,
+                                         generation=gen, meta={"eos": True}), alive)
 
     def _process_loop(self) -> None:
         try:
@@ -261,7 +322,10 @@ class PlaybackEngine:
                 continue
             if item.generation != self.gen:
                 continue
-            need = (self.pipe is not None and self.cleanfeed_on
+            if item.meta.get("eos"):
+                _put(self.proc_q, item, lambda it=item: it.generation == self.gen and not self._shutdown.is_set())
+                continue
+            need = (not self.rendered and self.pipe is not None and self.cleanfeed_on
                     and (self.view != View.ORIGINAL or self.peek))
             if need:
                 reset = item.generation != pipe_gen or not was_processing
@@ -269,21 +333,33 @@ class PlaybackEngine:
                     apply_mode(self.pipe, self.mode)
                     applied_mode, reset = self.mode, True
                 if reset:
+                    if hasattr(self.pipe, "ice"):
+                        # Only the worker mutates trackers. A new source or mode gets a fresh one.
+                        try:
+                            self.pipe.ice = ice_for_source(getattr(self.source, "path", None), self.auto_ice)
+                        except Exception:
+                            self.pipe.ice = None
+                            self.pipeline_error = traceback.format_exc()
                     self.pipe.reset()
                     pipe_gen = item.generation
                 self.pipe.debug_masks = self.diagnostics
                 if should_skip_processing(item.pts, self.clock.position(), self._est_proc_s,
-                                          0.25 * self.scheduler.frame_duration, self.playing):
+                                          0.25 * self.scheduler.frame_duration, self.clock.playing):
                     self.proc_skipped += 1
                     continue
                 try:
-                    item.result = self.pipe.process_gpu(item.data) if self.resident else self.pipe.process(item.data)
+                    if item.meta.get("resident", self.resident):
+                        item.result = self.pipe.process_gpu(item.data)
+                    else:
+                        item.result = self.pipe.process(item.data)
                 except Exception:
                     self.pipeline_error = traceback.format_exc()
                     item.result = None
                     self.pipe.reset()
                 if item.result is not None:
-                    self._est_proc_s = 0.8 * self._est_proc_s + 0.2 * item.result.timings_ms.get("total", 0.0) / 1e3
+                    # A single model load must not turn into a long skip after every seek.
+                    cost = item.result.timings_ms.get("total", 0.0) / 1e3
+                    self._est_proc_s = 0.8 * self._est_proc_s + 0.2 * min(cost, .1)
             was_processing = need
             item.t_processed = time.perf_counter()
             _put(self.proc_q, item, lambda it=item: it.generation == self.gen and not self._shutdown.is_set())
@@ -297,7 +373,10 @@ class PlaybackEngine:
                 continue
             if item.generation != self.gen:
                 continue
-            if self.playing and self.clock.position() > item.pts + self.scheduler.max_late:
+            if item.meta.get("eos"):
+                _put(self.ready_q, item, lambda it=item: it.generation == self.gen and not self._shutdown.is_set())
+                continue
+            if self.clock.playing and self.clock.position() > item.pts + self.scheduler.max_late:
                 self.prep_dropped += 1
                 continue
             result = item.result
@@ -305,7 +384,7 @@ class PlaybackEngine:
             processed = result.output if result is not None else item.data
             src = {View.ORIGINAL: item.data, View.PROCESSED: processed}.get(content)
             try:
-                if self.resident:
+                if item.meta.get("resident", self.resident):
                     import torch
 
                     img = compose_sbs_torch(item.data, processed) if src is None else src
@@ -337,12 +416,15 @@ class PlaybackEngine:
         if self.source is None:
             return None
         now = time.perf_counter()
-        while len(self.scheduler) < SCHEDULER_DEPTH:
+        while len(self.scheduler) < self._depth:
             try:
                 item = self.ready_q.get_nowait()
             except queue.Empty:
                 break
             if item.generation != self.gen:
+                continue
+            if item.meta.get("eos"):
+                self._eos[self.gen] = item.pts
                 continue
             self.scheduler.push(item)
             if item.result is not None and "total" in item.result.timings_ms:
@@ -350,6 +432,12 @@ class PlaybackEngine:
                 self.win_processed.add(item.t_processed)
                 self.last_stage_ms = dict(item.result.timings_ms)
             self.win_prep_ms.add(item.t_ready, (item.t_ready - item.t_processed) * 1e3)
+        # Cold start often compiles a kernel on frame two. Keep that work
+        # outside the active clock even when Play was pressed immediately.
+        new_generation = self.current is None or self.current.generation != self.gen
+        if new_generation and self.gen not in self._eos and len(self.scheduler) < self._depth:
+            if not len(self.scheduler) or now - self.scheduler.queue[0].t_ready < 2.0:
+                return None
         clock = self.clock.position()
         show, _ = self.scheduler.pick(clock)
         total = self.dropped_total
@@ -357,13 +445,20 @@ class PlaybackEngine:
             self.win_dropped.add(now, total - self._counted_drops)
             self._counted_drops = total
         eos = self._eos.get(self.gen)
-        if (show is None and eos is not None and not len(self.scheduler) and self.ready_q.empty()
-                and self.proc_q.empty() and self.decode_q.empty() and clock >= eos + self.scheduler.frame_duration):
-            if self.playing:
-                self.clock.pause()
-            self.finished = True
         if show is not None:
             self.current = show
+        visible = self.current is not None and self.current.generation == self.gen
+        if self._pending_play and visible:
+            if self._first_ready is None:
+                self._first_ready = now
+            if len(self.scheduler) >= 2 or eos is not None or now - self._first_ready >= .16:
+                self._resume_t = now
+                self._pending_play = False
+                self.clock.play()
+        if eos is not None and not len(self.scheduler) and show is None:
+            if not visible or clock >= eos + self.scheduler.frame_duration:
+                self.pause()
+                self.finished = True
         return show
 
     def on_presented(self, frame: Frame, t_present: float) -> None:
@@ -375,14 +470,14 @@ class PlaybackEngine:
         self.win_presented.add(t_present)
         if frame.t_decoded >= self._resume_t:
             self.win_e2e.add(t_present, (t_present - frame.t_decoded) * 1e3)
-        if self.playing:
+        if self.clock.playing:
             self.win_offset.add(t_present, (clock - frame.pts) * 1e3)
         if self.log is not None:
             self.log.append({"index": frame.index, "pts": frame.pts, "clock": clock, "t": t_present,
                              "e2e_ms": (t_present - frame.t_decoded) * 1e3 if frame.t_decoded >= self._resume_t else None,
                              "proc_ms": frame.result.timings_ms.get("total") if frame.result else None,
                              "prep_ms": (frame.t_ready - frame.t_processed) * 1e3,
-                             "playing": self.playing})
+                             "playing": self.clock.playing})
 
     @property
     def dropped_total(self) -> int:

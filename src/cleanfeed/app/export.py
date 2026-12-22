@@ -11,19 +11,22 @@ import threading
 import time
 import traceback
 
-from .modes import Quality, build_pipeline
+from .modes import Quality, build_pipeline, ice_for_source
 
 
 class ExportJob:
     def __init__(self, src: str, out: str, side_by_side: bool = False, mode: Quality = Quality.QUALITY,
                  start: float | None = None, duration: float | None = None, resident: bool | None = None,
-                 device: str = "auto"):
+                 device: str = "auto", auto_ice: bool = False, ice_samples: tuple | None = None):
         self.src, self.out, self.sbs, self.mode = src, out, side_by_side, mode
         self.start_s, self.duration_s = start, duration
         self.resident = resident
         self.device = device
+        self.auto_ice = auto_ice
+        self.ice_samples = ice_samples
         self.state = "idle"          # idle | running | done | cancelled | error
         self.message = ""
+        self.details = ""
         self.done_frames = 0
         self.total_frames: int | None = None
         self.proc_ms: list[float] = []
@@ -34,13 +37,17 @@ class ExportJob:
 
     @property
     def progress(self) -> float:
+        if self.state == "done":
+            return 1.0
         if not self.total_frames:
             return 0.0
-        return min(1.0, self.done_frames / self.total_frames)
+        return min(0.999, self.done_frames / self.total_frames)
 
     def start(self) -> None:
+        if self._thread is not None:
+            raise RuntimeError("This export job has already started.")
         self.state = "running"
-        self._thread = threading.Thread(target=self._run, daemon=True, name="cleanfeed-export")
+        self._thread = threading.Thread(target=self._run, daemon=False, name="cleanfeed-export")
         self._thread.start()
 
     def cancel(self) -> None:
@@ -53,20 +60,31 @@ class ExportJob:
     def _run(self) -> None:
         t0 = time.perf_counter()
         try:
-            from ..video import probe
+            from ..video import check_paths, frame_range, probe
 
+            if self._cancel.is_set():
+                self.state, self.message = "cancelled", "Export cancelled."
+                return
+            check_paths(self.src, [self.out])
             info = probe(self.src)
-            fps = float(info.fps)
-            from .sources import FileSource
+            if self.start_s is not None or self.duration_s is not None:
+                _, self.total_frames = frame_range(info, self.start_s, self.duration_s)
+            else:
+                # Count directly from the probe when possible. FileSource can also
+                # estimate progress from container duration if nb_frames is absent.
+                self.total_frames = getattr(info, "frames", None)
+                if self.total_frames is None:
+                    from .sources import FileSource
 
-            src = FileSource(self.src)
-            n_total = src.frames
-            if self.duration_s:
-                n_total = round(self.duration_s * fps)
-            elif self.start_s and n_total:
-                n_total -= round(self.start_s * fps)
-            self.total_frames = n_total
+                    self.total_frames = FileSource(self.src).frames
             pipe = build_pipeline(self.mode, self.device, debug_masks=False)
+            if self.ice_samples is None:
+                pipe.ice = ice_for_source(self.src, self.auto_ice)
+            else:
+                from ..ice import IceCleaner
+
+                # An explicit empty selection also overrides a registered profile.
+                pipe.ice = IceCleaner(self.ice_samples) if self.ice_samples else None
             resident = self.resident
             if resident is None:
                 try:
@@ -76,72 +94,50 @@ class ExportJob:
                 except Exception:
                     resident = False
             ok = self._run_resident(pipe, info) if resident else self._run_pipes(pipe, info)
-            self.wall_s = time.perf_counter() - t0
-            if self._cancel.is_set():
-                self._remove_partial()
-                self.state, self.message = "cancelled", "Export cancelled."
-            elif ok:
-                self.state, self.message = "done", f"Saved {os.path.basename(self.out)}"
+            if ok:
+                self.message = f"Saved {os.path.basename(self.out)}"
+                self.state = "done"
+            elif self._cancel.is_set():
+                self.message = "Export cancelled."
+                self.state = "cancelled"
             else:
-                self._remove_partial()
-                self.state, self.message = "error", "FFmpeg could not write the output file."
-        except FileNotFoundError:
-            self.state, self.message = "error", "FFmpeg was not found. Install FFmpeg and put it on PATH."
+                self.message = "FFmpeg could not write the output file."
+                self.state = "error"
         except Exception as e:  # shown calmly in the UI, details for the developer
-            self.state = "error"
-            self.message = f"Export stopped: {e.__class__.__name__}: {e}"
             self.details = traceback.format_exc()
+            if isinstance(e, FileNotFoundError) and not os.path.exists(self.src):
+                self.message = "The source recording could not be found."
+            elif isinstance(e, FileNotFoundError):
+                self.message = "Check the destination folder and FFmpeg installation."
+            elif isinstance(e, PermissionError):
+                self.message = "Close the destination video and choose a writable folder."
+            elif isinstance(e, BrokenPipeError):
+                self.message = "The encoder stopped. Check disk space and the video format."
+            else:
+                self.message = f"Export stopped. {e}"
+            self.state = "error"
+        finally:
+            self.wall_s = time.perf_counter() - t0
 
-    def _remove_partial(self) -> None:
-        try:
-            if os.path.exists(self.out):
-                os.remove(self.out)
-        except OSError:
-            pass
+    def _record_progress(self, elapsed: float) -> None:
+        self.proc_ms.append(elapsed)
+        self.done_frames += 1
+
+    def _encode(self, pipe, info, resident: bool) -> bool:
+        from .. import gpu
+        from ..cli import export_stream
+
+        cuda = self.device != "cpu" and gpu.available()
+        self.path_used = "GPU-resident (NVDEC, CUDA, NVENC)" if resident else (
+            "FFmpeg pipes" + (" (NVDEC/NVENC)" if cuda else " (CPU)")
+        )
+        n, _ = export_stream(pipe, self.src, [(self.out, self.sbs)], info, resident=resident, hwaccel=cuda,
+                             nvenc=cuda, start=self.start_s, duration=self.duration_s,
+                             progress=self._record_progress, cancelled=self._cancel.is_set)
+        return n > 0
 
     def _run_resident(self, pipe, info) -> bool:
-        from ..cli import side_by_side_gpu
-        from ..gpu_video import GpuVideoReader, GpuVideoWriter
-
-        fps = info.fps
-        start_frame = round((self.start_s or 0) * float(fps))
-        max_frames = round(self.duration_s * float(fps)) if self.duration_s else None
-        reader = GpuVideoReader(self.src, start_frame=start_frame, max_frames=max_frames)
-        a_start = start_frame / float(fps) if start_frame else None
-        writer = GpuVideoWriter(self.out, reader.width, reader.height, fps, audio_from=self.src, audio_start=a_start)
-        self.path_used = "GPU-resident (NVDEC, CUDA, NVENC)"
-        try:
-            for frame in reader:
-                if self._cancel.is_set():
-                    break
-                r = pipe.process_gpu(frame)
-                self.proc_ms.append(r.timings_ms.get("total", 0.0))
-                writer.write(side_by_side_gpu(frame, r.output) if self.sbs else r.output)
-                self.done_frames += 1
-        finally:
-            reader.close()
-            rc = writer.close()
-        return rc == 0
+        return self._encode(pipe, info, resident=True)
 
     def _run_pipes(self, pipe, info) -> bool:
-        from .. import gpu
-        from ..cli import side_by_side
-        from ..video import VideoReader, VideoWriter
-
-        cuda = gpu.available()
-        reader = VideoReader(self.src, hwaccel=cuda, start=self.start_s, duration=self.duration_s)
-        writer = VideoWriter(self.out, reader.width, reader.height, info.fps, audio_from=self.src, nvenc=cuda,
-                             audio_start=self.start_s, audio_duration=self.duration_s)
-        self.path_used = "FFmpeg pipes" + (" (NVDEC/NVENC)" if cuda else " (CPU)")
-        try:
-            for frame in reader:
-                if self._cancel.is_set():
-                    break
-                r = pipe.process(frame)
-                self.proc_ms.append(r.timings_ms.get("total", 0.0))
-                writer.write(side_by_side(frame, r.output) if self.sbs else r.output)
-                self.done_frames += 1
-        finally:
-            reader.close()
-            rc = writer.close()
-        return rc == 0
+        return self._encode(pipe, info, resident=False)

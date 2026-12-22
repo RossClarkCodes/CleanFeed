@@ -1,0 +1,171 @@
+{
+  "timestamp": "2026-12-21T18:03:25",
+  "git": "3cd3a65",
+  "input": "CBJ.mp4",
+  "resolution": [
+    1280,
+    720
+  ],
+  "fps": 59.94005994005994,
+  "machine": {
+    "cpu": 16,
+    "ram_gb": 63.4,
+    "gpu": "NVIDIA GeForce RTX 3070 Laptop GPU",
+    "torch": "2.11.0+cu128"
+  },
+  "note": "processing timings exclude decode/encode; end2end includes them (threaded).",
+  "modes": {
+    "cuda": {
+      "process": {
+        "pipeline": "guard-cuda",
+        "frame_ms": {
+          "mean": 33.318,
+          "p50": 33.739,
+          "p95": 38.239,
+          "p99": 40.089,
+          "max": 40.79,
+          "n": 234
+        },
+        "stages_ms": {
+          "shot": {
+            "mean": 1.135,
+            "p50": 1.084,
+            "p95": 1.429,
+            "p99": 1.626,
+            "max": 1.746,
+            "n": 234
+          },
+          "geometry": {
+            "mean": 6.179,
+            "p50": 6.247,
+            "p95": 7.594,
+            "p99": 8.523,
+            "max": 9.448,
+            "n": 234
+          },
+          "glass": {
+            "mean": 1.211,
+            "p50": 0.33,
+            "p95": 3.265,
+            "p99": 3.752,
+            "max": 4.265,
+            "n": 234
+          },
+          "foreground": {
+            "mean": 17.719,
+            "p50": 18.032,
+            "p95": 20.231,
+            "p99": 22.157,
+            "max": 23.334,
+            "n": 234
+          },
+          "board_model": {
+            "mean": 1.432,
+            "p50": 1.411,
+            "p95": 1.653,
+            "p99": 1.831,
+            "max": 1.959,
+            "n": 233
+          },
+          "upload": {
+            "mean": 0.428,
+            "p50": 0.412,
+            "p95": 0.514,
+            "p99": 0.627,
+            "max": 0.689,
+            "n": 233
+          },
+          "composite": {
+            "mean": 0.499,
+            "p50": 0.471,
+            "p95": 0.657,
+            "p99": 0.797,
+            "max": 0.901,
+            "n": 233
+          },
+          "download": {
+            "mean": 4.536,
+            "p50": 5.041,
+            "p95": 5.376,
+            "p99": 5.46,
+            "max": 5.862,
+            "n": 233
+          }
+        },
+        "edited_frames": 233,
+        "frames": 234,
+        "deadline_misses_16_67ms": 234
+      },
+      "end2end": {
+        "frames": 234,
+        "wall_s": 7.29,
+        "fps": 32.1,
+        "latency_decode_to_encoder_ms": {
+          "mean": 116.874,
+          "p50": 115.202,
+          "p95": 131.126,
+          "p99": 158.738,
+          "max": 187.089,
+          "n": 234
+        },
+        "cpu_percent_of_one_core": 317.1,
+        "rss_mb": 1750.0,
+        "realtime_60fps": false
+      },
+      "gpu": {
+        "gpu_util_mean": 17.7,
+        "gpu_util_max": 33.0,
+        "vram_used_mb_max": 615.0,
+        "nvenc_util_mean": 3.0,
+        "nvdec_util_mean": 0.9,
+        "samples": 50,
+        "torch_peak_allocated_mb": 11.4
+      }
+    }
+  },
+  "decode_only": {
+    "frames": 234,
+    "fps": 277.0
+  },
+  "encode_only_nvenc": {
+    "frames": 234,
+    "fps": 372.6
+  },
+  "gpu_resident": {
+    "pipeline": "guard-cuda-resident",
+    "frames": 234,
+    "edited_frames": 233,
+    "wall_s": 7.25,
+    "fps": 32.3,
+    "process_ms": {
+      "mean": 30.26,
+      "p50": 26.548,
+      "p95": 51.063,
+      "p99": 58.187,
+      "max": 390.013,
+      "n": 234
+    },
+    "deadline_misses_16_67ms": 234,
+    "latency_decoded_to_encoded_ms": {
+      "mean": 30.787,
+      "p50": 27.027,
+      "p95": 51.582,
+      "p99": 58.664,
+      "max": 392.693,
+      "n": 234
+    },
+    "cpu_percent_of_one_core": 344.7,
+    "rss_mb": 1750.9,
+    "realtime_60fps": false,
+    "mux_rc": 0,
+    "gpu": {
+      "gpu_util_mean": 5.9,
+      "gpu_util_max": 15.0,
+      "vram_used_mb_max": 327.0,
+      "nvenc_util_mean": 7.8,
+      "nvdec_util_mean": 2.6,
+      "samples": 25,
+      "torch_peak_allocated_mb": 33.5
+    }
+  }
+}

@@ -7,14 +7,20 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import subprocess
 import sys
 import time
+from collections.abc import Callable
+from contextlib import ExitStack
 
 import cv2
 import numpy as np
 
+from .continuity import composite, transitions
 from .pipeline import build_default
-from .video import VideoReader, VideoWriter
+from .profiles import load_registered
+from .video import VideoInfo, VideoReader, VideoWriter, check_paths, frame_range, probe, staged_output, verify_output
 
 
 def side_by_side(a: np.ndarray, b: np.ndarray) -> np.ndarray:
@@ -53,38 +59,76 @@ def side_by_side_gpu(a, b):
     return canvas
 
 
-def _process_gpu_resident(args: argparse.Namespace) -> int:
-    from .gpu_video import GpuVideoReader, GpuVideoWriter
-    from .video import probe
+def _build_pipeline(args: argparse.Namespace, **kwargs):
+    pipe = build_default(ice_profile=args.ice_profile, **kwargs)
+    if not args.ice_profile and not getattr(args, "no_ice", False):
+        pipe.ice = load_registered(args.input)
+        if pipe.ice is None and getattr(args, "auto_ice", False):
+            from .auto_ice import AutoIce
 
-    info = probe(args.input)
-    start_frame = int(round((args.start or 0) * float(info.fps)))
-    max_frames = int(round(args.duration * float(info.fps))) if args.duration else None
-    reader = GpuVideoReader(args.input, start_frame=start_frame, max_frames=max_frames)
-    w, h, fps = reader.width, reader.height, info.fps
-    a_start = start_frame / float(fps) if start_frame else None
-    out = GpuVideoWriter(args.output, w, h, fps, audio_from=args.input, audio_start=a_start)
-    sbs = GpuVideoWriter(args.side_by_side, w, h, fps, audio_from=args.input, audio_start=a_start) \
-        if args.side_by_side else None
-    pipe = build_default(device="cuda", debug_masks=False)
-    times, n, edited = [], 0, 0
-    t_wall = time.perf_counter()
-    for frame in reader:
-        r = pipe.process_gpu(frame)
-        times.append(r.timings_ms.get("total", 0.0))
-        edited += r.edited
-        out.write(r.output)
-        if sbs:
-            sbs.write(side_by_side_gpu(frame, r.output))
-        n += 1
-        if n % 600 == 0:
-            print(f"  {n} frames, median {np.median(times):.1f} ms/frame (processing only)", flush=True)
-    wall = time.perf_counter() - t_wall
-    rc = out.close()
-    if sbs:
-        rc |= sbs.close()
-    _print_summary(n, edited, wall, times, pipe.name + "-resident", "cuda (NVDEC/NVENC, GPU-resident)")
-    return rc
+            pipe.ice = AutoIce()
+    return pipe
+
+
+def export_stream(pipe, source: str, outputs: list[tuple[str, bool]], info: VideoInfo, *,
+                  resident: bool, hwaccel: bool, nvenc: bool, start: float | None, duration: float | None,
+                  progress: Callable[[float], None], cancelled: Callable[[], bool]) -> tuple[int, int]:
+    """One transactional export path for the desktop and CLI.
+
+    Each output specifies its path and whether to compose the comparison view.
+    All encoders finish and pass validation before replacing any destination.
+    """
+    check_paths(source, [dest for dest, _ in outputs])
+    first, count = frame_range(info, start, duration)
+    offset = first / float(info.fps) if first else None
+    length = count / float(info.fps) if count else None
+    with ExitStack() as stack:
+        staged = [stack.enter_context(staged_output(dest)) for dest, _ in outputs]
+        if resident:
+            from .gpu_video import GpuVideoReader, GpuVideoWriter
+
+            reader = GpuVideoReader(source, start_frame=first, max_frames=count)
+            writer_cls, options = GpuVideoWriter, {}
+            compose = side_by_side_gpu
+        else:
+            reader = VideoReader(source, hwaccel=hwaccel, start=offset, frame_limit=count)
+            writer_cls, options = VideoWriter, {"nvenc": nvenc}
+            compose = side_by_side
+        stack.callback(reader.close)
+        writers = []
+        for path in staged:
+            writer = writer_cls(path, reader.width, reader.height, info.fps, audio_from=source,
+                                audio_start=offset, audio_duration=length, **options)
+            stack.callback(writer.abort)
+            writers.append(writer)
+        stream = pipe.process_gpu_stream(reader, confirm_start=True) if resident else pipe.process_stream(reader)
+        if hasattr(stream, "close"):
+            stack.callback(stream.close)
+        n = edited = 0
+        for frame, result, opacity in transitions(stream, info.fps):
+            if cancelled():
+                return 0, 0
+            image = composite(frame, result.output, opacity)
+            for writer, (_, compare) in zip(writers, outputs, strict=True):
+                writer.write(compose(frame, image) if compare else image)
+            n += 1
+            edited += int(opacity > 0)
+            progress(result.timings_ms.get("total", 0.0))
+        if cancelled():
+            return 0, 0
+        if not n:
+            raise ValueError("There are no video frames in the selected range.")
+        if info.frames is not None and n != count:
+            raise RuntimeError(f"Decoded {n} of {count} expected frames. The export was stopped.")
+        for writer, path in zip(writers, staged, strict=True):
+            if writer.close() != 0:
+                raise RuntimeError("Encoding failed. Check free space and the output format.")
+            verify_output(path, info, n)
+        if cancelled():
+            return 0, 0
+        for path, (dest, _) in zip(staged, outputs, strict=True):
+            os.replace(path, dest)
+        return n, edited
 
 
 def _print_summary(n, edited, wall, times, name, device) -> None:
@@ -99,35 +143,38 @@ def _print_summary(n, edited, wall, times, name, device) -> None:
 
 
 def cmd_process(args: argparse.Namespace) -> int:
-    if not args.no_hwaccel and not args.no_nvenc:
+    from . import gpu
+
+    hwaccel = not args.no_hwaccel and gpu.available()
+    nvenc = not args.no_nvenc and gpu.available()
+    resident = False
+    if hwaccel and nvenc:
         from . import gpu_video
-        if gpu_video.available():
-            return _process_gpu_resident(args)
-    reader = VideoReader(args.input, hwaccel=not args.no_hwaccel, start=args.start, duration=args.duration)
-    w, h, fps = reader.width, reader.height, reader.info.fps
-    out = VideoWriter(args.output, w, h, fps, audio_from=args.input, nvenc=not args.no_nvenc,
-                      audio_start=args.start, audio_duration=args.duration)
-    sbs = (VideoWriter(args.side_by_side, w, h, fps, audio_from=args.input, nvenc=not args.no_nvenc,
-                       audio_start=args.start, audio_duration=args.duration) if args.side_by_side else None)
-    pipe = build_default()
-    times, n, edited = [], 0, 0
-    t_wall = time.perf_counter()
-    for frame in reader:
-        r = pipe.process(frame)
-        times.append(r.timings_ms.get("total", 0.0))
-        edited += r.edited
-        out.write(r.output)
-        if sbs:
-            sbs.write(side_by_side(frame, r.output))
-        n += 1
-        if n % 120 == 0:
-            print(f"  {n} frames, median {np.median(times):.1f} ms/frame (processing only)", flush=True)
-    rc = out.close()
-    if sbs:
-        rc |= sbs.close()
-    wall = time.perf_counter() - t_wall
-    _print_summary(n, edited, wall, times, pipe.name, pipe.device + " (FFmpeg pipes)")
-    return rc
+
+        resident = gpu_video.available()
+    outputs = [(args.output, False)]
+    if args.side_by_side:
+        outputs.append((args.side_by_side, True))
+    times = []
+
+    def progress(elapsed: float):
+        times.append(elapsed)
+        if len(times) % (600 if resident else 120) == 0:
+            print(f"  {len(times)} frames, median {np.median(times):.1f} ms/frame (processing only)", flush=True)
+
+    try:
+        check_paths(args.input, [dest for dest, _ in outputs])
+        info = probe(args.input)
+        pipe = _build_pipeline(args, debug_masks=False, device="cuda" if resident else "auto")
+        started = time.perf_counter()
+        n, edited = export_stream(pipe, args.input, outputs, info, resident=resident, hwaccel=hwaccel, nvenc=nvenc,
+                                  start=args.start, duration=args.duration, progress=progress, cancelled=lambda: False)
+    except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
+        print(f"Export failed. {exc}", file=sys.stderr)
+        return 1
+    device = "cuda (NVDEC/NVENC, pipelined, proc_ms excludes front stage)" if resident else pipe.device + " (FFmpeg pipes)"
+    _print_summary(n, edited, time.perf_counter() - started, times, pipe.name + ("-stream" if resident else ""), device)
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -137,6 +184,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("input")
     p.add_argument("-o", "--output", required=True)
     p.add_argument("--side-by-side")
+    ice = p.add_mutually_exclusive_group()
+    ice.add_argument("--ice-profile", help="Override the registered profile with samples made by scripts/ice_profile.py")
+    ice.add_argument("--auto-ice", action="store_true",
+                     help="Experimentally learn repeated ice prints in memory when no registered profile matches")
+    ice.add_argument("--no-ice", action="store_true", help="Disable automatic ice sponsor cleanup for this recording")
     p.add_argument("--start", type=float)
     p.add_argument("--duration", type=float)
     p.add_argument("--no-hwaccel", action="store_true")

@@ -13,6 +13,7 @@ bench/results/*.raw
 *.mkv
 *.mov
 *.onnx
+!src/cleanfeed/guard.onnx
 *.engine
 .env
 .env.*

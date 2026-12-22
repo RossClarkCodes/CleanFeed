@@ -43,6 +43,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..profiles import recording_directory
 from . import style
 from .engine import PlaybackEngine
 from .export import ExportJob
@@ -53,6 +54,8 @@ from .view import make_view, ui_font
 
 VIDEO_FILTER = "Video files (*.mp4 *.mov *.mkv *.m4v *.avi *.ts *.mts *.webm);;All files (*)"
 HIDE_AFTER_S = 2.5
+ICE_DISCOVERY = "Find on-ice ads (experimental)"
+ICE_HINT = "For videos without a registered profile. Repeated logos are learned in memory for this video only."
 
 
 def fmt_time(t: float) -> str:
@@ -200,21 +203,34 @@ class StartPanel(QWidget):
         lay.addWidget(tag)
         lay.addSpacing(44)
 
-        self.open_button = QPushButton("Open video")
-        self.open_button.setObjectName("primary")
-        self.open_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.open_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.prepare_button = QPushButton("Prepare and play")
+        self.prepare_button.setObjectName("primary")
+        self.prepare_button.setToolTip("Clean a recording, save it as an MP4 and play it when ready")
+        self.open_button = QPushButton("Preview cleanup")
+        self.open_button.setToolTip("Open a recording with live cleanup controls")
+        self.render_button = QPushButton("Play an export")
+        self.render_button.setToolTip("Watch an already cleaned file at its recorded frame rate")
+        for button in (self.prepare_button, self.open_button, self.render_button):
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         row = QHBoxLayout()
         row.addStretch(1)
-        row.addWidget(self.open_button)
+        row.addWidget(self.prepare_button)
         row.addStretch(1)
         lay.addLayout(row)
         lay.addSpacing(14)
-        hint = QLabel("or drop a video file anywhere")
+        hint = QLabel("Save a cleaned copy first for smooth playback.")
         hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        hint.setStyleSheet(f"color: {style.FAINT}; font-size: 12px; background: transparent;")
+        hint.setStyleSheet(f"color: {style.MUTED}; font-size: 13px; background: transparent;")
         lay.addWidget(hint)
-        lay.addSpacing(26)
+        lay.addSpacing(22)
+        options = QHBoxLayout()
+        options.addStretch(1)
+        options.addWidget(self.open_button)
+        options.addSpacing(16)
+        options.addWidget(self.render_button)
+        options.addStretch(1)
+        lay.addLayout(options)
 
         srow = QHBoxLayout()
         srow.addStretch(1)
@@ -271,33 +287,62 @@ class Toast(QLabel):
 
 
 class ExportDialog(QDialog):
-    def __init__(self, parent, src_path: str, mode: Quality):
+    def __init__(self, parent, src_path: str, mode: Quality, auto_ice: bool = False, *, prepare: bool = False):
         super().__init__(parent)
-        self.setWindowTitle("Export")
+        self.setWindowTitle("Prepare and play" if prepare else "Export")
+        self.preparing = prepare
         self.setModal(True)
         self.setMinimumWidth(520)
         self.src_path, self.mode = src_path, mode
         self.job: ExportJob | None = None
+        self._close_after_cancel = False
         lay = QVBoxLayout(self)
         lay.setContentsMargins(24, 22, 24, 20)
         lay.setSpacing(12)
-        title = QLabel("Export processed video")
+        title = QLabel("Save a clean copy" if prepare else "Export processed video")
         title.setFont(ui_font(17, QFont.Weight.Normal))
         lay.addWidget(title)
-        sub = QLabel(f"{os.path.basename(src_path)}  ·  {mode.value} mode  ·  audio copied from the source")
+        sub = QLabel(f"{os.path.basename(src_path)}  ·  {mode.value} mode")
+        sub.setTextFormat(Qt.TextFormat.PlainText)
+        sub.setWordWrap(True)
         sub.setStyleSheet(f"color: {style.MUTED}; font-size: 12px;")
         lay.addWidget(sub)
         row = QHBoxLayout()
         stem, _ = os.path.splitext(src_path)
         self.path_edit = QLineEdit(stem + "_cleanfeed.mp4")
-        browse = QPushButton("Choose…")
-        browse.clicked.connect(self._browse)
+        self.browse = QPushButton("Choose…")
+        self.browse.clicked.connect(self._browse)
         row.addWidget(self.path_edit, 1)
-        row.addWidget(browse)
+        row.addWidget(self.browse)
         lay.addLayout(row)
         self.sbs = QCheckBox("Side-by-side  (original | CleanFeed)")
         self.sbs.toggled.connect(self._sbs_toggled)
         lay.addWidget(self.sbs)
+        self.auto_ice = QCheckBox(ICE_DISCOVERY)
+        self.auto_ice.setToolTip(ICE_HINT)
+        self.auto_ice.setChecked(auto_ice)
+        from ..profiles import load_registered
+
+        profile = load_registered(src_path)
+        self.references = tuple(t.image for t in profile.targets) if profile else None
+        self.chosen = None
+        self.ice_summary = QLabel()
+        self.review_btn = QPushButton("Review ice ads")
+        self.review_btn.setStyleSheet(f"border: 1px solid {style.FAINT};")
+        self.review_btn.clicked.connect(self._review_ice)
+        self.reset_ice = QPushButton("Reset")
+        self.reset_ice.clicked.connect(self._reset_ice)
+        options = QHBoxLayout()
+        options.addWidget(self.auto_ice)
+        options.addWidget(self.ice_summary)
+        options.addStretch()
+        options.addWidget(self.reset_ice)
+        options.addWidget(self.review_btn)
+        lay.addLayout(options)
+        self._update_ice()
+        self.autoplay = QCheckBox("Play the saved video when ready")
+        self.autoplay.setChecked(prepare)
+        lay.addWidget(self.autoplay)
         self.progress = QProgressBar()
         self.progress.setRange(0, 1000)
         self.progress.setTextVisible(False)
@@ -305,20 +350,55 @@ class ExportDialog(QDialog):
         lay.addSpacing(4)
         lay.addWidget(self.progress)
         self.status = QLabel(" ")
+        self.status.setWordWrap(True)
+        self.status.setTextFormat(Qt.TextFormat.PlainText)
         self.status.setStyleSheet(f"color: {style.MUTED}; font-size: 12px;")
         lay.addWidget(self.status)
         btns = QHBoxLayout()
         btns.addStretch(1)
         self.cancel_btn = QPushButton("Close")
         self.cancel_btn.clicked.connect(self._cancel_or_close)
-        self.start_btn = QPushButton("Export")
+        self.start_btn = QPushButton("Prepare" if prepare else "Export")
         self.start_btn.setStyleSheet("QPushButton { border: 1px solid rgba(255,255,255,0.7); padding: 6px 20px; }")
         self.start_btn.clicked.connect(self.start)
+        self.watch_btn = QPushButton("Play export")
+        self.watch_btn.clicked.connect(self._watch)
+        self.watch_btn.hide()
+        btns.addWidget(self.watch_btn)
         btns.addWidget(self.cancel_btn)
         btns.addWidget(self.start_btn)
         lay.addLayout(btns)
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._poll)
+
+    def _review_ice(self):
+        from .ice_review import IceReview
+
+        review = IceReview(self, self.src_path, self.references, self.chosen)
+        if review.exec() == QDialog.DialogCode.Accepted:
+            self.references = review.samples
+            self.chosen = review.chosen
+            self._update_ice()
+        review.deleteLater()
+
+    def _reset_ice(self):
+        from ..profiles import load_registered
+
+        profile = load_registered(self.src_path)
+        self.references = tuple(t.image for t in profile.targets) if profile else None
+        self.chosen = None
+        self._update_ice()
+
+    def _update_ice(self):
+        self.auto_ice.setVisible(self.references is None)
+        self.ice_summary.setVisible(self.references is not None)
+        self.reset_ice.setVisible(self.chosen is not None)
+        if self.chosen is not None:
+            n = len(self.chosen)
+            self.ice_summary.setText(f"Ice tracking  ·  {n} selected" if n else "Ice tracking off")
+        elif self.references is not None:
+            n = len(self.references)
+            self.ice_summary.setText(f"Ice tracking  ·  {n} saved reference{'s' if n != 1 else ''}")
 
     def _sbs_toggled(self, on: bool) -> None:
         p = self.path_edit.text()
@@ -335,14 +415,37 @@ class ExportDialog(QDialog):
         out = self.path_edit.text().strip()
         if not out:
             return
-        if os.path.abspath(out) == os.path.abspath(self.src_path):
+        if self.job is not None and self.job.state == "running":
+            return
+        if os.path.normcase(os.path.abspath(out)) == os.path.normcase(os.path.abspath(self.src_path)):
             self.status.setText("Choose a different file name than the source.")
             return
-        self.job = ExportJob(self.src_path, out, side_by_side=self.sbs.isChecked(), mode=self.mode,
-                             start=start or None, duration=duration or None)
+        if os.path.exists(out):
+            try:
+                if os.path.samefile(out, self.src_path):
+                    self.status.setText("The output points to the source. Choose another file.")
+                    return
+            except OSError:
+                self.status.setText("Unable to check the destination. Choose another file.")
+                return
+            answer = QMessageBox.question(
+                self, "Replace an existing video?",
+                f"Replace {os.path.basename(out)} when the export finishes?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        self.watch_btn.hide()
+        self.progress.setValue(0)
+        self.browse.setEnabled(False)
+        samples = None if self.chosen is None else tuple(self.references[i] for i in self.chosen)
+        self.job = ExportJob(self.src_path, out, ice_samples=samples, side_by_side=self.sbs.isChecked(), mode=self.mode,
+                             start=start or None, duration=duration or None, auto_ice=self.auto_ice.isChecked())
         self.job.start()
         self.start_btn.setEnabled(False)
         self.sbs.setEnabled(False)
+        self.auto_ice.setEnabled(False)
+        self.review_btn.setEnabled(False)
+        self.reset_ice.setEnabled(False)
         self.path_edit.setEnabled(False)
         self.cancel_btn.setText("Cancel")
         self.status.setText("Starting…")
@@ -355,31 +458,62 @@ class ExportDialog(QDialog):
             return
         self.progress.setValue(int(j.progress * 1000))
         if j.state == "running":
+            if not self.cancel_btn.isEnabled():
+                return
+            if j.done_frames and j.total_frames and j.done_frames >= j.total_frames:
+                self.status.setText("Finishing and checking the video…")
+                return
             if j.done_frames:
                 el = time.perf_counter() - self._t0
                 fps = j.done_frames / max(el, 1e-6)
                 left = (j.total_frames - j.done_frames) / fps if j.total_frames and fps else 0
-                self.status.setText(f"{j.done_frames} / {j.total_frames or '?'} frames  ·  {fps:.0f} fps"
-                                    f"  ·  about {fmt_time(left)} left")
+                remaining = f"  ·  about {fmt_time(left)} left" if j.total_frames else ""
+                self.status.setText(f"{j.done_frames} / {j.total_frames or '?'} frames  ·  {fps:.0f} fps{remaining}")
             return
         self._timer.stop()
         self.status.setText(j.message)
+        self.browse.setEnabled(True)
+        self.cancel_btn.setEnabled(True)
+        self.watch_btn.setVisible(j.state == "done")
+        if self._close_after_cancel:
+            self.reject()
+            return
         self.cancel_btn.setText("Close")
         self.start_btn.setEnabled(True)
         self.sbs.setEnabled(True)
+        self.auto_ice.setEnabled(True)
+        self.review_btn.setEnabled(True)
+        self.reset_ice.setEnabled(True)
         self.path_edit.setEnabled(True)
+        if j.state == "done" and self.autoplay.isChecked():
+            self._watch()
+
+    def _watch(self) -> None:
+        if self.job is None or self.job.state != "done":
+            return
+        window = self.parent()
+        if window.open_render(self.job.out):
+            if self.preparing:
+                window.set_return_source(self.src_path, 0., self.auto_ice.isChecked())
+            self.accept()
 
     def _cancel_or_close(self) -> None:
         if self.job is not None and self.job.state == "running":
             self.job.cancel()
+            self.cancel_btn.setEnabled(False)
             self.status.setText("Cancelling…")
         else:
             self.accept()
 
-    def closeEvent(self, e) -> None:  # noqa: N802
+    def reject(self) -> None:
+        # The window close button and Esc both go through QDialog.reject.
+        # Keep the event loop alive until the worker releases its output.
         if self.job is not None and self.job.state == "running":
-            self.job.cancel()
-        super().closeEvent(e)
+            self._close_after_cancel = True
+            self._cancel_or_close()
+            return
+        self._timer.stop()
+        super().reject()
 
 
 # ------------------------------------------------------------------------------------- main window
@@ -403,6 +537,9 @@ class MainWindow(QMainWindow):
         self._last_activity = time.perf_counter()
         self._bar_visible = True
         self._seen_pipeline_error: str | None = None
+        self._seen_decode_error: str | None = None
+        self._opening_at: float | None = None
+        self._return_to: tuple[str, float, bool] | None = None
         self._export_dialog: ExportDialog | None = None
 
         central = QWidget()
@@ -416,6 +553,8 @@ class MainWindow(QMainWindow):
         self.view.installEventFilter(self)
         self.start_panel = StartPanel(central)
         self.start_panel.open_button.clicked.connect(self.open_dialog)
+        self.start_panel.prepare_button.clicked.connect(self.prepare_recording)
+        self.start_panel.render_button.clicked.connect(self._render_dialog)
         self.start_panel.source_combo.activated.connect(self._source_chosen)
         self._build_control_bar(central)
         self.toast = Toast(central)
@@ -452,6 +591,7 @@ class MainWindow(QMainWindow):
         self.time_label = QLabel("0:00 / 0:00")
         self.time_label.setObjectName("timeLabel")
         self.stats_label = QLabel("")
+        self.stats_label.hide()
         self.stats_label.setObjectName("statsLabel")
         self.stats_label.setToolTip("processing fps · processing latency p50 (2 s) · decode-to-display p50 · dropped")
         row.addWidget(self.play_btn)
@@ -461,6 +601,11 @@ class MainWindow(QMainWindow):
         row.addWidget(self.stats_label)
         row.addStretch(1)
 
+        self.back_btn = QPushButton("Back to source")
+        self.back_btn.clicked.connect(self._back_to_source)
+        self.back_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.back_btn.hide()
+        row.addWidget(self.back_btn)
         self.cf_toggle = CleanFeedToggle()
         self.cf_toggle.toggled.connect(self.set_cleanfeed)
         row.addWidget(self.cf_toggle)
@@ -524,8 +669,11 @@ class MainWindow(QMainWindow):
             self.addAction(a)
             return a
         act("Open video…", self.open_dialog, "Ctrl+O")
+        act("Play an exported video…", self._render_dialog, "Ctrl+Shift+O")
         self.export_action = act("Export…", self.export_dialog, "Ctrl+E")
         m.addSeparator()
+        self.auto_ice_action = act(ICE_DISCOVERY, self.set_auto_ice, checkable=True)
+        self.auto_ice_action.setToolTip(ICE_HINT)
         self.diag_action = act("Developer diagnostics", lambda on: self.set_diagnostics(on), "D", True)
         self.mute_action = act("Mute", lambda on: self.set_muted(on), "M", True)
         act("Fullscreen", self.toggle_fullscreen, "F")
@@ -552,14 +700,60 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------------------------- opening
     def open_dialog(self) -> None:
-        start_dir = os.path.dirname(self.source.path) if self.source else os.getcwd()
+        start_dir = os.path.dirname(self.source.path) if self.source else recording_directory()
         path, _ = QFileDialog.getOpenFileName(self, "Open video", start_dir, VIDEO_FILTER)
         if path:
             self.open_path(path)
 
-    def open_path(self, path: str) -> bool:
+    def prepare_recording(self) -> None:
+        """Render the recording without running a concurrent preview in the background."""
+        from .sources import FileSource
+
+        path, _ = QFileDialog.getOpenFileName(self, "Prepare a recording", recording_directory(), VIDEO_FILTER)
+        if not path:
+            return
         try:
-            self.source = self.engine.open(path)
+            FileSource(path)
+        except SourceError as exc:
+            self.error_handler("Can't open this video", str(exc))
+            return
+        self._export_dialog = ExportDialog(self, path, Quality.QUALITY, prepare=True)
+        self._export_dialog.open()
+
+    def _render_dialog(self) -> None:
+        root = os.path.dirname(self.source.path) if self.source else recording_directory()
+        path, _ = QFileDialog.getOpenFileName(self, "Play an exported video", root, VIDEO_FILTER)
+        if path:
+            self.open_render(path)
+
+    def open_render(self, path: str) -> bool:
+        """Watch a finished file at the source clock rate, without another cleanup pass."""
+        e = self.engine
+        previous = self._return_to
+        if self.source is not None and not e.rendered:
+            previous = self.source.path, e.display_position(), e.auto_ice
+        if not self.open_path(path, rendered=True):
+            return False
+        self._return_to = previous
+        self.back_btn.setVisible(previous is not None)
+        e.play()
+        return True
+
+    def set_return_source(self, path: str, position: float, auto_ice: bool) -> None:
+        self._return_to = path, position, auto_ice
+        self.back_btn.show()
+
+    def _back_to_source(self) -> None:
+        if self._return_to:
+            path, position, auto_ice = self._return_to
+            if self.open_path(path):
+                self.engine.auto_ice = auto_ice
+                self.auto_ice_action.setChecked(auto_ice)
+                self.engine.seek(position, playing=False)
+
+    def open_path(self, path: str, *, rendered: bool = False) -> bool:
+        try:
+            self.source = self.engine.open(path, rendered=rendered)
         except SourceError as e:
             self.error_handler("Can't open this video", str(e))
             return False
@@ -567,13 +761,23 @@ class MainWindow(QMainWindow):
             self.error_handler("Can't open this video", f"{os.path.basename(path)}\n\n{e.__class__.__name__}: {e}")
             return False
         self.setWindowTitle(f"CleanFeed  —  {self.source.label}")
+        self._seen_decode_error = None
+        self._return_to = None
+        self.back_btn.hide()
+        self.engine.peek = self.view.overlay.peek = False
+        self.view.overlay.info = self._info()
+        for widget in (self.cf_toggle, *self.view_buttons.values(), self.mode_combo, self.export_btn):
+            widget.setVisible(not rendered)
+        self.export_action.setEnabled(not rendered)
+        self.auto_ice_action.setEnabled(not rendered)
+        self.auto_ice_action.setChecked(self.engine.auto_ice)
         self.start_panel.hide()
         self.control_bar.show()
         self._show_bar()
         self.view.set_frame(None)
         self.view.update()
-        if not self.engine.pipeline_ready.is_set():
-            self.toast.show_text("Starting engine…", 2500)
+        self._opening_at = time.perf_counter()
+        self.toast.hide()
         return True
 
     def _source_chosen(self, idx: int) -> None:
@@ -614,7 +818,7 @@ class MainWindow(QMainWindow):
 
     def seek_relative(self, dt: float) -> None:
         if self.source is not None:
-            base = self.engine.current.pts if self.engine.current else self.engine.position()
+            base = self.engine.display_position()
             self.engine.seek(base + dt)
             self._show_bar()
 
@@ -623,7 +827,7 @@ class MainWindow(QMainWindow):
             self.engine.refresh()
 
     def set_cleanfeed(self, on: bool) -> None:
-        if self.engine.cleanfeed_on == on:
+        if self.engine.rendered or self.engine.cleanfeed_on == on or (on and self.engine.device == "unavailable"):
             return
         self.engine.cleanfeed_on = on
         self.cf_toggle.blockSignals(True)
@@ -633,28 +837,39 @@ class MainWindow(QMainWindow):
         self._refresh_if_paused()
 
     def set_view(self, view: View) -> None:
+        if self.engine.rendered:
+            return
         self.view_buttons[view].setChecked(True)
         if self.engine.view == view:
             return
         self.engine.view = view
         self._refresh_if_paused()
 
+    def set_auto_ice(self, on: bool) -> None:
+        self.engine.set_auto_ice(on)
+        self.auto_ice_action.setChecked(self.engine.auto_ice)
+        if self.source is not None:
+            self.toast.show_text("Ice discovery on for videos without a profile" if on else "Ice discovery off")
+
     def cycle_view(self) -> None:
         views = list(View)
         self.set_view(views[(views.index(self.engine.view) + 1) % len(views)])
 
     def set_mode(self, mode: Quality) -> None:
-        if mode is None or self.engine.mode == mode:
+        if self.engine.rendered or mode is None or self.engine.mode == mode:
             return
         self.engine.mode = mode
         idx = self.mode_combo.findData(mode)
         if self.mode_combo.currentIndex() != idx:
             self.mode_combo.setCurrentIndex(idx)
         self.toast.show_text(f"{mode.value} mode  ·  detection at {pipeline_settings(mode)['det_width']} px")
-        self._refresh_if_paused()
+        if self.engine.auto_ice:
+            self.engine.refresh()
+        else:
+            self._refresh_if_paused()
 
     def set_peek(self, on: bool) -> None:
-        if self.engine.peek == on:
+        if self.engine.rendered or self.engine.peek == on:
             return
         self.engine.peek = on
         self.view.overlay.peek = on
@@ -663,6 +878,7 @@ class MainWindow(QMainWindow):
 
     def set_diagnostics(self, on: bool) -> None:
         self.engine.diagnostics = on
+        self.stats_label.setVisible(on and self.width() >= 1120)
         self.view.overlay.diagnostics = on
         self.sysmon.set_enabled(on)
         self.diag_action.setChecked(on)
@@ -670,7 +886,7 @@ class MainWindow(QMainWindow):
         self.view.update()
 
     def set_muted(self, on: bool) -> None:
-        self.engine.clock.set_muted(on)
+        self.engine.set_muted(on)
         self.mute_action.setChecked(on)
         self.toast.show_text("Muted" if on else "Sound on")
 
@@ -684,7 +900,8 @@ class MainWindow(QMainWindow):
         rows = [("Space", "Play / pause"), ("C", "CleanFeed on / off"), ("O (hold) or click-and-hold", "Peek at original"),
                 ("1 / 2 / 3, V", "Processed / Original / Side by side"), ("P", "Quality / Performance"),
                 ("← / →", "Back / forward 5 s"), ("F, double-click", "Fullscreen (Esc exits)"),
-                ("M", "Mute"), ("D", "Developer diagnostics"), ("Ctrl+O / Ctrl+E", "Open / Export")]
+                ("M", "Mute"), ("D", "Developer diagnostics"), ("Ctrl+O / Ctrl+E", "Open / Export"),
+                ("Ctrl+Shift+O", "Play an export without processing it again")]
         html = "<table cellspacing='6'>" + "".join(
             f"<tr><td style='color:#8c8c8c;padding-right:18px'>{k}</td><td>{v}</td></tr>" for k, v in rows) + "</table>"
         box = QMessageBox(self)
@@ -693,12 +910,14 @@ class MainWindow(QMainWindow):
         box.open()
 
     def export_dialog(self) -> None:
+        if self.engine.rendered:
+            return
         if self.source is None:
             self.toast.show_text("Open a video first")
             return
         self.engine.pause()
         self.play_btn.set_playing(False)
-        self._export_dialog = ExportDialog(self, self.source.path, self.engine.mode)
+        self._export_dialog = ExportDialog(self, self.source.path, self.engine.mode, auto_ice=self.engine.auto_ice)
         self._export_dialog.open()
 
     # ------------------------------------------------------------------------------------- input
@@ -782,31 +1001,53 @@ class MainWindow(QMainWindow):
     def _tick(self) -> None:
         f = self.engine.tick()
         if f is not None:
+            self._opening_at = None
+            if self.toast.text() == "Preparing video…":
+                self.toast.hide()
             self.view.set_frame(f)
             self.view.repaint()
 
     def _info(self) -> dict:
         e = self.engine
-        path = ("GPU-resident (NVDEC to CUDA)" if e.resident else "FFmpeg pipe") if e.pipeline_ready.is_set() else "…"
+        resident = e.resident and not e.software_decode
+        path = ("GPU-resident (NVDEC to CUDA)" if resident else "FFmpeg pipe") if e.pipeline_ready.is_set() else "…"
         return {"device": e.device, "path": path, "backend": getattr(self.view, "backend", "?"),
                 "mode": f"{e.mode.value} (det {pipeline_settings(e.mode)['det_width']} px)",
-                "cleanfeed_on": e.cleanfeed_on, "view": e.view}
+                "cleanfeed_on": e.cleanfeed_on and not e.rendered, "view": e.view}
 
     def _update_ui(self) -> None:
         e = self.engine
         if e.pipeline_ready.is_set():
             if e.device == "unavailable":
-                self.start_panel.status.setText("Engine unavailable  ·  original video only")
+                self.start_panel.status.setText("Cleanup unavailable  ·  original video only")
+                self.start_panel.prepare_button.setEnabled(False)
+                self.start_panel.open_button.setText("Open original")
+                self.cf_toggle.setText("Original only")
+                self.cf_toggle.setChecked(False)
+                self.cf_toggle.setEnabled(False)
             else:
                 dev = "GPU" if e.device == "cuda" else "CPU"
                 self.start_panel.status.setText(f"Engine ready  ·  {dev}" + ("  ·  GPU-resident decode" if e.resident else ""))
         if e.pipeline_error and e.pipeline_error != self._seen_pipeline_error:
             self._seen_pipeline_error = e.pipeline_error
             print(e.pipeline_error, file=sys.stderr)
-            self.toast.show_text("CleanFeed hit a problem on a frame and showed the original instead", 3000)
+            if e.device == "unavailable":
+                self.toast.show_text("Could not start cleanup. You can still play recordings.", 4000)
+            else:
+                self.toast.show_text("CleanFeed showed the original frame after a processing error", 3000)
         if self.source is None:
             return
-        pos = e.current.pts if e.current is not None else e.position()
+        if self._opening_at is not None and time.perf_counter() - self._opening_at > .35:
+            if not self.toast.isVisible() and not e.decode_error:
+                self.toast.show_text("Preparing video…", 30000)
+        if e.decode_error and e.decode_error != self._seen_decode_error:
+            self._opening_at = None
+            self.toast.hide()
+            self._seen_decode_error = e.decode_error
+            print(e.decode_error, file=sys.stderr)
+            self.error_handler("Video playback stopped", "This part of the file could not be decoded. "
+                               "Try another position or open a different recording.")
+        pos = e.display_position()
         dur = e.duration
         self.time_label.setText(f"{fmt_time(pos)} / {fmt_time(dur)}")
         if not self.seek.isSliderDown() and dur > 0:
@@ -818,8 +1059,9 @@ class MainWindow(QMainWindow):
         self.view.overlay.stats = st
         self.view.overlay.system = self.sysmon.snapshot
         self.view.overlay.info = self._info()
-        if e.playing:
-            parts = [f"proc {st.proc_fps:.0f} fps"]
+        self.stats_label.setVisible(e.diagnostics and self.width() >= 1120)
+        if e.playing and e.diagnostics:
+            parts = [f"screen {st.display_fps:.0f} fps"]
             if st.proc_ms_p50 is not None:
                 parts.append(f"{st.proc_ms_p50:.1f} ms")
             if st.e2e_ms_p50 is not None:
@@ -835,6 +1077,13 @@ class MainWindow(QMainWindow):
             self._hide_bar()
 
     def closeEvent(self, e) -> None:  # noqa: N802
+        dialog = self._export_dialog
+        if dialog is not None and dialog.job is not None and dialog.job.state == "running":
+            e.ignore()
+            if not dialog._close_after_cancel:
+                dialog.finished.connect(lambda: QTimer.singleShot(0, self.close))
+            dialog.reject()
+            return
         self.tick_timer.stop()
         self.ui_timer.stop()
         self.sysmon.close()

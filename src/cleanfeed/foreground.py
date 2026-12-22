@@ -30,10 +30,13 @@ def kickplate_occlusion(frame, g: BoardGeometry, samples: int = 3) -> np.ndarray
     ys = np.clip(np.round(g.kick_top[None, :] + fr * (g.kick_bottom - g.kick_top)[None, :]).astype(int), 0, h - 1)
     px = frame.sample_points(ys, np.broadcast_to(xs[None, :], ys.shape))      # (samples, N, 3) BGR
     hsv = cv2.cvtColor(np.ascontiguousarray(px, dtype=np.uint8), cv2.COLOR_BGR2HSV)
-    lo, hi = np.array(YELLOW_LO), np.array(YELLOW_HI)
-    yellow = np.all((hsv >= lo) & (hsv <= hi), axis=2)
-    votes = (~yellow).sum(axis=0)
-    return votes >= (samples + 1) // 2
+    yellow = cv2.inRange(hsv, YELLOW_LO, YELLOW_HI)
+    if samples == 3:
+        # The default majority vote needs no integer reduction or RGB-sized
+        # temporaries. Keep the original tie rule for other sample counts.
+        a, b, c = yellow
+        return ((a & b) | ((a | b) & c)) == 0
+    return (yellow == 0).sum(axis=0) >= (samples + 1) // 2
 
 
 def caprail_occlusion(frame, g: BoardGeometry, offsets: tuple[float, ...] = (0.04, 0.10),

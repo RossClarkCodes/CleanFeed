@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import subprocess
 import tempfile
+from collections import deque
 from collections.abc import Iterator
 from fractions import Fraction
 
@@ -62,19 +63,50 @@ class GpuVideoWriter:
         self.enc = nvc.CreateEncoder(width, height, "ABGR", False, codec="h264", preset="P4",
                                      tuning_info="low_latency", rc="vbr", cq=cq, fps=round(float(fps)),
                                      gop=int(round(float(fps))) * 2, bf=0)
+        # A burst at a cut or end of input can fill the encoder queue.
+        # Keep submitted surfaces alive until their packet comes back.
+        # Without B frames submission and packet order are identical.
+        self._free = deque()
+        self._submitted = deque()
         fd, self.es_path = tempfile.mkstemp(suffix=".h264", dir=os.path.dirname(os.path.abspath(path)) or ".")
         self.es = os.fdopen(fd, "wb")
-        self.rgba = torch.empty((height, width, 4), dtype=torch.uint8, device="cuda")
-        self.rgba[..., 3] = 255
         self.frames = 0
 
     def write(self, rgb: torch.Tensor) -> None:
-        self.rgba[..., :3] = rgb       # ABGR surface = R,G,B,A bytes in memory
-        for pkt in self.enc.Encode(self.rgba):
+        if self._free:
+            rgba = self._free.popleft()
+        else:
+            rgba = rgb.new_empty((*rgb.shape[:2], 4))
+            rgba[..., 3] = 255
+        rgba[..., :3] = rgb       # ABGR surface = R,G,B,A bytes in memory
+        # PyTorch's fence orders the copy before Encode. It cannot stop
+        # the next frame overwriting a surface still in use by NVENC.
+        torch.cuda.current_stream(rgba.device).synchronize()
+        self._submitted.append(rgba)
+        for pkt in self.enc.Encode(rgba):
             self.es.write(bytes(pkt["data"]))
+            self._free.append(self._submitted.popleft())
         self.frames += 1
 
+    def abort(self) -> None:
+        """Discard the owned elementary stream, even on failed encoding or muxing."""
+        if self.es_path is not None:
+            try:
+                self.es.close()
+            finally:
+                try:
+                    os.remove(self.es_path)
+                except FileNotFoundError:
+                    pass
+                self.es_path = None
+
     def close(self) -> int:
+        try:
+            return self._mux()
+        finally:
+            self.abort()
+
+    def _mux(self) -> int:
         for pkt in self.enc.EndEncode():
             self.es.write(bytes(pkt["data"]))
         self.es.close()
@@ -86,7 +118,11 @@ class GpuVideoWriter:
             if self.audio_start:
                 cmd += ["-ss", str(self.audio_start)]
             cmd += ["-i", self.audio_from, "-map", "0:v", "-map", "1:a?", "-c:a", "copy"]
-        cmd += ["-c:v", "copy", "-t", f"{duration:.6f}", "-movflags", "+faststart", self.path]
-        rc = subprocess.call(cmd)
-        os.remove(self.es_path)
-        return rc
+        # NVENC embeds an integer fps in the raw bitstream. FFmpeg otherwise
+        # prefers that over -framerate, losing 3.6 seconds/hour on 59.94 fps
+        # video. There are no B-frames, so packet N is also display frame N.
+        step = f"{self.fps.denominator}/{self.fps.numerator}/TB"
+        timestamps = f"setts=pts=round(N*{step}):dts=round(N*{step}):duration=round({step})"
+        cmd += ["-c:v", "copy", "-bsf:v", timestamps, "-video_track_timescale", str(self.fps.numerator),
+                "-t", f"{duration:.6f}", "-movflags", "+faststart", self.path]
+        return subprocess.call(cmd, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))

@@ -1,0 +1,63 @@
+{
+  "timestamp": "2026-12-21T11:29:14",
+  "git": "3cd3a65",
+  "input": "CBJ.mp4",
+  "resolution": [
+    1280,
+    720
+  ],
+  "fps": 59.94005994005994,
+  "machine": {
+    "cpu": 16,
+    "ram_gb": 63.4,
+    "gpu": "NVIDIA GeForce RTX 3070 Laptop GPU",
+    "torch": "2.11.0+cu128"
+  },
+  "note": "processing timings exclude decode/encode; end2end includes them (threaded).",
+  "modes": {},
+  "decode_only": {
+    "frames": 234,
+    "fps": 257.8
+  },
+  "encode_only_nvenc": {
+    "frames": 234,
+    "fps": 376.7
+  },
+  "gpu_resident": {
+    "pipeline": "guard-cuda-resident",
+    "frames": 234,
+    "edited_frames": 233,
+    "wall_s": 8.81,
+    "fps": 26.6,
+    "process_ms": {
+      "mean": 36.693,
+      "p50": 31.801,
+      "p95": 63.768,
+      "p99": 72.479,
+      "max": 404.401,
+      "n": 234
+    },
+    "deadline_misses_16_67ms": 234,
+    "latency_decoded_to_encoded_ms": {
+      "mean": 37.387,
+      "p50": 32.47,
+      "p95": 64.504,
+      "p99": 73.684,
+      "max": 407.723,
+      "n": 234
+    },
+    "cpu_percent_of_one_core": 187.7,
+    "rss_mb": 1818.5,
+    "realtime_60fps": false,
+    "mux_rc": 0,
+    "gpu": {
+      "gpu_util_mean": 11.3,
+      "gpu_util_max": 45.0,
+      "vram_used_mb_max": 544.0,
+      "nvenc_util_mean": 12.0,
+      "nvdec_util_mean": 2.9,
+      "samples": 30,
+      "torch_peak_allocated_mb": 35.0
+    }
+  }
+}
