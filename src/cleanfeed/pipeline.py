@@ -6,6 +6,7 @@ import time
 from collections import deque
 from collections.abc import Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor, wait
+from dataclasses import replace
 
 import cv2
 import numpy as np
@@ -19,9 +20,10 @@ from .deglint import Observation, resolve
 from .foreground import caprail_occlusion, keep_columns, kickplate_occlusion
 from .frames import CpuFrame, GpuFrame
 from .fringe import refine
-from .geometry import BoardGeometry, detect_board, yellow_mask
+from .geometry import BoardGeometry, detect_board, plausible, yellow_mask
 from .glass import GlassTracker, paint, panel_patch
 from .glass_start import GlassStart
+from .goal_frame import goal_frame, goal_posts
 from .goal_text import clear_goal_text
 from .guard import ForegroundGuard
 from .headink import HeadInk
@@ -30,6 +32,7 @@ from .ice_window import IceFrame, IceWindow
 from .net_type import clear_net_type
 from .photograph import bridge_photo, protect_photo
 from .plate import PLATE_ROWS, AdPlate
+from .printmem import shade
 from .reconstruct import STRIP_ROWS, BoardModel, render
 from .rink_lines import find_lines, protect_paint
 from .scorebug import ScorebugTracker
@@ -39,6 +42,10 @@ from .steady import BoardHistory, BoardLock
 from .visor import seal_visor
 from .wave_badge import clear_wave
 from .whip import protect_pan
+
+# Boards that grow by more than this from one picture to the next are a mistake,
+# unless they stay that tall for a while.
+LEAP, BELIEVE = 1.25, 8
 
 # Each pipeline may have only one surface task in flight. A separate pool
 # avoids deadlocks with nested reference searches in the ice tracker.
@@ -312,6 +319,7 @@ class ClassicalPipeline:
             from .plate_gpu import GpuAdPlate
             self.gpu_plate = GpuAdPlate(self.plate)
         self.prev_geom: BoardGeometry | None = None
+        self.tall, self.doubts = 0., 0   # last height believed, consecutive pictures with a very different one
         self.editing = False
 
     def _reset_temporal(self) -> None:
@@ -334,6 +342,7 @@ class ClassicalPipeline:
         self.lock.reset()
         self.graphics.reset()
         self._reset_temporal()
+        self.tall, self.doubts = 0., 0
         self.prev_geom = None
         self.editing = False
 
@@ -351,18 +360,45 @@ class ClassicalPipeline:
         boxes = self.graphics.update(small, (w, h), cut) if self.guard is not None else []
         t["shot"] = (time.perf_counter() - t0) * 1e3
         t1 = time.perf_counter()
-        g = detect_board(np.empty((h, w, 0), np.uint8), self.det_width, small=small)
+        # Boards of one shot shine through people of the other during a dissolve.
+        mixing = self.guard is not None and self.shots.mixing
+        g = None if mixing else detect_board(np.empty((h, w, 0), np.uint8), self.det_width, small=small)
         if self.guard is not None:
             g = separate_amber(g, small, w)
+            if g is not None and not plausible(g):
+                g = None
         t["geometry"] = (time.perf_counter() - t1) * 1e3
-        return {"cut": cut, "dx": dx, "dy": dy, "g": g, "t": t, "boxes": boxes, "small": small}
+        return {"cut": cut, "dx": dx, "dy": dy, "g": g, "t": t, "boxes": boxes, "small": small,
+                "mixing": mixing}
+
+    def _check_height(self, g: BoardGeometry, prev: BoardGeometry, dx: float) -> BoardGeometry:
+        """Keep the last height if the boards seem to leap up into the crowd, or to collapse.
+
+        A wide yellow panel can win the search for the rail, or the kick plate
+        itself. The lower edge is still right then. Boards that shrink a little
+        too fast do no harm and are accepted, but the height before is not
+        forgotten at once.
+        """
+        now = float(np.median(g.kick_top - g.board_top))
+        known = prev.kick_top - prev.board_top
+        # Smoothed boards lag behind a fast zoom. Compare the measurements themselves.
+        too_tall = now >= LEAP * max(self.tall, float(np.median(known)))
+        if self.doubts >= BELIEVE or not (too_tall or now * LEAP <= self.tall):
+            self.doubts, self.tall = 0, now
+            return g
+        self.doubts += 1
+        if not too_tall and now > .5 * self.tall:
+            return g
+        height = np.interp(np.arange(g.x0, g.x1) - dx, np.arange(prev.x0, prev.x1), known)
+        top = g.kick_top - height
+        return replace(g, board_top=np.maximum(g.board_top, top) if too_tall else top)
 
     def _analyze(self, access, t: dict, t0: float, front: dict | None = None):
         f = front if front is not None else self._front(access)
         t.update(f["t"])
         w = access.width
         cut, dx, dy, g = f["cut"], f["dx"], f["dy"], f["g"]
-        if cut:
+        if cut or f.get("mixing"):
             self._reset_temporal()
             self.prev_geom = None
             self.editing = False
@@ -383,6 +419,10 @@ class ClassicalPipeline:
             self.prev_geom = None
             self._reset_temporal()
             return None, conf, cut
+        if self.prev_geom is None:
+            self.tall, self.doubts = float(np.median(g.kick_top - g.board_top)), 0
+        elif self.guard is not None:
+            g = self._check_height(g, self.prev_geom, dx)
         if self.prev_geom is not None and self.geom_smooth > 0:
             if self.guard is not None:
                 g = _recover_rail(g, self.prev_geom, f["small"], w, dx, dy)
@@ -454,6 +494,17 @@ class ClassicalPipeline:
             fg_strip = seal_visor(strip, before_visor, self.guard.score)
             protected |= fg_strip & ~before_visor
             protect_paint(strip, fg_strip, protected, find_lines(f["small"], g, w), g)
+            if self.guard.tight is not None:
+                # The rules above allow for a loose outline. This one is tight.
+                fg_strip = fg_strip & self.guard.tight
+                protected &= fg_strip
+            # A goal stands still before the boards, so the print memory takes it for print.
+            frame_of_goal = goal_frame(strip, self.guard.score, float(np.median(g.kick_top - g.board_top)))
+            posts = goal_posts(access, g, self.guard.pixels) if self.guard.tight is not None else None
+            for part in (frame_of_goal, posts):
+                if part is not None:
+                    fg_strip = fg_strip | part
+                    protected |= part
             for left, top, right, bottom in f["boxes"]:
                 j = slice(max(0, left - g.x0), max(0, right - g.x0))
                 if np.any(g.board_top[j] < bottom):
@@ -505,10 +556,10 @@ class ClassicalPipeline:
                 return self._ice_only(g, ice, w, dx, dy), conf, cut
             return None, conf, cut
         t3 = time.perf_counter()
-        lighting_cols = keep_cols.copy()
-        if self.guard is not None:
-            lighting_cols[g.x0:g.x1] |= fg_strip.mean(axis=0) > .2
-        field = self.model.update(access, g, keep_cols=lighting_cols, shift_x=dx, strip=strip)
+        field = self.model.update(access, g, keep_cols=keep_cols, shift_x=dx, strip=strip, keep=fg_strip)
+        if self.guard is not None and self.guard.tight is None:
+            # The outline of distant boards already holds faint pucks.
+            field = shade(field, self.guard.veil)
         t["board_model"] = (time.perf_counter() - t3) * 1e3
         self.editing = True
         return {"g": g, "keep_cols": keep_cols, "occ": occ, "field": field, "shift": (dx, dy),

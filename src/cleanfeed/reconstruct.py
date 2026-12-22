@@ -2,9 +2,9 @@
 
 The clean board is modelled in rectified strip coordinates (v = 0 at the board top, 1 at the kick
 plate; one strip column per frame column) as a smooth colour field estimated from the pixels that
-already look like plain white board. Normalised smoothing along the board fills the
-areas covered by ads with the lighting of their neighbourhood, which keeps the natural horizontal
-and vertical shading instead of pasting a flat white graphic. The field is smoothed over time.
+already look like plain white board, and from the lighting visible in the ads (see light.py).
+This keeps the natural horizontal and vertical shading instead of pasting a flat white graphic.
+The field moves with the boards and is smoothed over time.
 """
 
 from __future__ import annotations
@@ -13,8 +13,11 @@ import cv2
 import numpy as np
 
 from .geometry import BoardGeometry
+from .light import board_light
 
 STRIP_ROWS = 16
+# Largest change per frame of a surface that has been measured before, in grey levels.
+PULSE = .75
 DEFAULT_BOARD_BGR = np.array([208.0, 209.0, 210.0], np.float32)
 
 
@@ -28,20 +31,22 @@ def sample_strip(frame: np.ndarray, g: BoardGeometry, rows: int = STRIP_ROWS) ->
 
 
 class BoardModel:
-    def __init__(self, sigma_frac: float = 0.03, ema: float = 0.125):
-        self.sigma_frac = sigma_frac
+    def __init__(self, ema: float = 0.06, whip: float = 0.08):
         self.ema = ema
-        self.field: np.ndarray | None = None      # (rows, width, 3), aligned to last geometry columns
-        self.x0 = 0
+        self.whip = whip                          # pan per frame, in picture widths, that smears all print
+        self.reset()
 
     def reset(self) -> None:
-        self.field = None
+        self.field: np.ndarray | None = None      # (rows, width, 3), aligned to last geometry columns
+        self.age: np.ndarray | None = None        # measurements behind each column
+        self.x0 = 0
 
     def update(self, frame, g: BoardGeometry, keep_cols: np.ndarray | None = None,
-               shift_x: float = 0.0, strip: np.ndarray | None = None) -> np.ndarray:
+               shift_x: float = 0.0, strip: np.ndarray | None = None, keep: np.ndarray | None = None) -> np.ndarray:
         """``frame``: BGR numpy array or a frame accessor with sample_strip (cleanfeed.frames).
 
         ``strip``: optional precomputed (k*STRIP_ROWS, W, 3) strip; it is box-averaged down.
+        ``keep_cols``, ``keep``: columns of the frame and pixels of the strip that are not board.
         """
         if strip is not None and strip.shape[0] % STRIP_ROWS == 0:
             strip = cv2.resize(strip, (strip.shape[1], STRIP_ROWS), interpolation=cv2.INTER_AREA)
@@ -50,80 +55,32 @@ class BoardModel:
         else:
             strip = frame.sample_strip(g, STRIP_ROWS)
         width = frame.shape[1] if isinstance(frame, np.ndarray) else frame.width
-        rows = strip.shape[0]
-        values = cv2.convertScaleAbs(strip)
-        hsv = cv2.cvtColor(values, cv2.COLOR_BGR2HSV)
-        white = ((hsv[..., 1] < 32) & (hsv[..., 2] > 133)).astype(np.uint8)
+        rows, columns = strip.shape[:2]
         if keep_cols is not None:
-            white[:, keep_cols[g.x0:g.x1].astype(bool, copy=False)] = 0
-        # Faded edges around lettering often pass a white/grey colour test.
-        # Require that a patch is quiet before using it to light the board.
-        kernel = np.ones((2, 5), np.uint8)
-        white = cv2.erode(white, kernel)
-        core = slice(int(0.2 * rows), int(np.ceil(0.85 * rows)))
-        # A coloured panel with white text may offer almost no real surface.
-        sparse = white[core].mean() < .14
-        lum = cv2.cvtColor(values, cv2.COLOR_BGR2GRAY)
-        span = cv2.morphologyEx(lum, cv2.MORPH_GRADIENT, kernel)
-        white[span > 15] = 0
-        sparse = sparse or white[core].mean() < .05
-        if sparse:
-            gain = np.linspace(1.025, .965, rows, dtype=np.float32)
-            field = np.broadcast_to(gain[:, None, None] * DEFAULT_BOARD_BGR, strip.shape).copy()
-        else:
-            sc = strip[core].astype(np.float32, copy=False)
-            wc = white[core].astype(np.float32)
-            glob = np.array(cv2.mean(sc, mask=white[core])[:3], np.float32)
-            # Estimate horizontal lighting on the interior rows only.
-            sigma = max(4.0, self.sigma_frac * width)
-            num = cv2.reduce(sc * wc[..., None], 0, cv2.REDUCE_SUM)
-            den = cv2.reduce(wc, 0, cv2.REDUCE_SUM)
-            # Three box passes approximate the Gaussian at constant cost per
-            # column. Smooth colour and weight together, then normalise. A
-            # weak global prior keeps isolated dark gaps from casting shadows.
-            ws = 2 * round(sigma) + 1
-            data = np.concatenate((num, den[..., None]), axis=2)
-            for _ in range(3):
-                data = cv2.blur(data, (ws, 1))
-            num, den = data[:, :, :3], data[:, :, 3:]
-            prior = .1 * len(sc)
-            horiz = (num + prior * glob) / (den + prior)
-
-            # Estimate the vertical gradient relative to that local lighting,
-            # so unevenly spaced gaps in the print do not bias entire rows.
-            level = cv2.cvtColor(horiz, cv2.COLOR_BGR2GRAY)
-            counts = white.sum(axis=1)
-            delta = ((lum - level) * white).sum(axis=1) / np.maximum(counts, 1)
-            delta = np.clip(delta, -10, 10) * np.minimum(1, counts / (0.08 * g.width))
-            shade = np.convolve(np.pad(delta, 1, mode="edge"), [.25, .5, .25], "valid")
-            field = horiz + shade.astype(np.float32)[:, None, None]
-        if self.field is not None:
-            prev = self._align(self.field, self.x0 + shift_x, g.x0, field.shape[1])
-            if prev is not None:
-                # Newly revealed board has no history. Repeating the old edge
-                # here would drag a dark or tinted panel along during a pan.
-                src_x = np.arange(field.shape[1]) + g.x0 - self.x0 - shift_x
-                seen = (src_x >= 0) & (src_x <= self.field.shape[1] - 1)
-                # Unseen columns are replaced below, so the blend can be
-                # contiguous over the full strip.
-                if sparse:
-                    field = prev
-                else:
-                    # A change of advertiser can temporarily replace nearly
-                    # every lighting sample. Limit its effect on the white
-                    # surface, including the edges newly revealed by a pan.
-                    delta = np.clip(field - prev, -6., 6.)
-                    field = prev + self.ema * delta
-                if not seen.all():
-                    # One local estimate per side. Avoid pulling a coloured
-                    # ad from one end of the rink to the other.
-                    lo, hi = np.flatnonzero(seen)[[0, -1]]
-                    if lo:
-                        field[:, :lo] = field[:, lo:lo + 1]
-                    if hi + 1 < field.shape[1]:
-                        field[:, hi + 1:] = field[:, hi:hi + 1]
-        self.field, self.x0 = field, g.x0
-        return field
+            blocked = np.broadcast_to(keep_cols[g.x0:g.x1].astype(bool, copy=False), (rows, columns))
+            keep = blocked if keep is None else keep.astype(bool, copy=False) | blocked[:1]
+        prev = None if self.field is None else self._align(self.field, self.x0 + shift_x, g.x0, columns)
+        light = board_light(strip, keep) if prev is None or abs(shift_x) < self.whip * width else None
+        if prev is None:
+            self.age = np.full(columns, light is not None, np.float32)
+            if light is None:
+                gain = np.linspace(1.025, .965, rows, dtype=np.float32)
+                light = np.broadcast_to(gain[:, None, None] * DEFAULT_BOARD_BGR, strip.shape).copy()
+            self.field, self.x0 = light, g.x0
+            return light
+        # Newly revealed board has no history. It takes the edge of the known
+        # part until its own light has been measured.
+        source = np.arange(columns) + g.x0 - self.x0 - shift_x
+        seen = (source >= 0) & (source <= self.field.shape[1] - 1)
+        self.age = np.where(seen, np.interp(source, np.arange(self.field.shape[1]), self.age), 0).astype(np.float32)
+        if light is not None:
+            # A change of advertiser can temporarily replace nearly every
+            # lighting sample. Limit its effect on the known surface.
+            delta = np.maximum(self.ema, 1 / (self.age + 1))[:, None] * (light - prev)
+            prev = prev + np.where(self.age[:, None] > 0, np.clip(delta, -PULSE, PULSE), delta)
+            self.age = np.minimum(self.age + 1, 60)
+        self.field, self.x0 = prev.astype(np.float32, copy=False), g.x0
+        return self.field
 
     @staticmethod
     def _align(prev: np.ndarray, prev_x0: float, x0: int, width: int) -> np.ndarray | None:
@@ -174,8 +131,11 @@ def render(frame: np.ndarray, g: BoardGeometry, field: np.ndarray, keep: np.ndar
         ys = np.arange(y_lo, y_hi, dtype=np.float32)[:, None]
         # pixel row y covers [y-0.5, y+0.5]; coverage of [top, bot]
         cov = np.clip(np.minimum(ys + 0.5, bot) - np.maximum(ys - 0.5, top), 0, 1)
+        # A row that is mostly rail belongs to the rail. The first row lying
+        # completely on the board gets full opacity when the ramp is one pixel.
+        cov = np.clip(2 * cov - 1, 0, 1)
         ramp = np.maximum(1.0, feather_frac * (bot - top))
-        edge = np.clip(np.minimum(ys - top, bot - ys) / ramp, 0, 1)
+        edge = np.clip((np.minimum(ys - top, bot - ys) + 0.5) / ramp, 0, 1)
         alpha = cov * edge * (keep[y_lo:y_hi, x_lo:x_hi] == 0)
         vn = np.clip((ys - top) / np.maximum(bot - top, 1e-3), 0, 1)
         map_x = np.broadcast_to(np.arange(c0, c1, dtype=np.float32)[None, :], vn.shape).copy()

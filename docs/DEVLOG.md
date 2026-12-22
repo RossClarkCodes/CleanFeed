@@ -384,3 +384,132 @@ RTX 3070 Laptop GPU, 234 CBJ frames at 720p. Separate decode and encode tests ra
 | Decoded to encoded | 35.274 | 51.432 | 317.561 |
 
 The surface worker overlaps foreground processing. Times include only frames where each operation ran. The full benchmark is recorded in bench/results/20261221-221903_3cd3a65.json.
+
+## 2026-12-22 | Print memory for distant boards, and a first look at five new games
+
+Goal: 97% coverage and mean flicker 1.0. Neither is reached.
+
+- `printmem.py` remembers board print in board coordinates and compares it with sub-pixel alignment. The guard releases repeated print and keeps whatever stands in front of it. It runs only where the boards are under 32 px tall. The compositors now also cover the first and last board row fully.
+- A release needs a clearer background score for dark pixels near a player and where the kick plate is hidden, and never happens within a pixel or two of recognised foreground. This followed lost stick and net pixels on seeds that were not used for tuning.
+- A faint puck smear is believed only if it stands out from the sixth strongest smear in the picture. Without this rule, misaligned lettering was shaded as if it were a puck on real clips (NJ at 270p: 6.7% of the board, 2.1% with it).
+
+### Synthetic, 480x270, CPU path, committed (49c954c) to new
+
+Seed 0 baselines were measured on CUDA.
+
+| Case | Coverage | Mean flicker | Foreground altered |
+|---|---|---|---|
+| mixed s0 | 0.815 to 0.887 | 11.59 to 10.33 | 0.00001 now |
+| board_battle s0 | 0.835 to 0.913 | 4.50 to 4.56 | 0.00048 now |
+| white_jerseys s0 | 0.665 to 0.916 | 11.55 to 5.25 | 0.00000 now |
+| thin_objects s0 | 0.654 to 0.886 | 16.26 to 9.65 | 0.00000 now |
+| fast_pan s0 | 0.695 to 0.894 | 26.43 to 14.35 | 0.00003 now |
+| board_battle s6, unseen | 0.772 to 0.875 | 8.53 to 7.57 | 0.00000 to 0.00006 |
+| thin_objects s6, unseen | 0.732 to 0.867 | 11.29 to 10.15 | 0.00010 to 0.00023 |
+| white_jerseys s6, unseen | 0.787 to 0.912 | 9.22 to 6.26 | 0.00000 to 0.00000 |
+| fast_pan s6, unseen | 0.748 to 0.871 | 24.82 to 18.24 | 0.00006 to 0.00042 |
+| board_battle s2 | 0.679 to 0.787 | 12.18 to 11.55 | 0.00059 to 0.00226 (limit 0.002) |
+
+- Safety is slightly worse than before on some seeds. Worst objects on seed 6 were a puck at 46% (9.8% worst object before) and a stick at 8.5% (2.2% before).
+- With a perfect mask the present smooth surface still gives mean flicker of 0.75 to 2.60 depending on the scenario. Reaching 1.0 everywhere needs a different surface, not only a better mask.
+
+### 720p
+
+- The memory is off there, so 720p is unchanged apart from the edge rows. A fast puck darkens the board by about 5%, no more than a letter slightly out of register. With the memory on, summed puck loss on two thin_objects clips fell from 37.6 and 17.4 to 1.1 and 1.4, but 11% of the NJ boards were smudged, at roughly 14 ms more per frame (CPU, busy machine).
+
+### Five new games (looked at only, no tuning)
+
+Capitals at Leafs, Blue Jackets at Flyers, Blues at Panthers, Mammoth at Canucks and Hurricanes at Golden Knights. Fixed excerpts at 45, 120 and 200 s, 60 frames each at 720p, live path. Same findings in the committed and the new version:
+
+- Part of the goal crossbar is painted over in Blues at Panthers near 120 s. Confirmed in a file export. This breaks the gameplay rule and predates this work.
+- White board is painted over a player during a crossfade in Capitals at Leafs near 120 s.
+- Boards in closer or steeper views are left untouched in 4 of 15 excerpts, with the ads in full view.
+
+### Verification
+
+- Protected files and Ruff passed, with 452 CPU and 22 GPU unit tests. Synthetic acceptance: 27 failures, 22 passes, one skip and one deselection (25 failures before). The two new failures are the per-object limit: 2 of 47 pixels of a stick in mixed and 1 of 20 pixels of a puck in thin_objects. Coverage, PSNR, both flicker limits and lock-on still fail in all five scenarios. `scripts/check.py` therefore exits 1.
+- A three-second 1080p export decoded to 180 frames with matching audio length. Frames were inspected as stills. No clip was watched at playing speed.
+- Speed at 720p could not be compared. The machine was at 65% CPU load from other programs, and three alternating runs of 150 CBJ frames gave 24.7, 25.5 and 27.9 fps for the new version and 26.4, 28.0 and 16.3 fps for the committed one. The memory adds roughly 6 to 8 ms per frame at 270p on the CPU.
+
+## 2026-12-22 | Goal frame, rims around players, black jerseys
+
+Replaces the numbers of the previous entry for the current code. Goal unchanged: 97% coverage, mean flicker 1.0. Neither is reached.
+
+- **Crossbar.** The network scores the middle of the bar as background and recognises only parts near the posts. The history step then removed more. `goal_frame.py` finds the red outline by shape: a thin straight line that hangs together with recognised red paint reaching the bottom of the boards. It follows the line up to the posts. About 1 ms per frame, at every resolution. Red lettering above the bar, beyond a post, orange lettering and ribbons have tests.
+- **Rims.** Where the print behind is known, a pixel beside a player that holds under 3% of the player's colour and under 1% of black is released. Thin recognised shapes (sticks) keep one more pixel on each side. This also cleared the two per-object failures of the previous entry.
+- **Black jersey before a black ad.** Found at 640x360: the picture equals the remembered print, so parts of the player were painted white (30 damaged object-frames in mixed, 2 in the committed version). Black print above or below a player now needs a score under -6.2. That leaves 7, and costs up to 1.7 points of coverage.
+
+### Synthetic, CPU path, committed (49c954c) to new
+
+| Case | Coverage | Mean flicker | Worst object |
+|---|---|---|---|
+| mixed s0 | 0.815 to 0.884 | 11.59 to 10.34 | 0.8% |
+| board_battle s0 | 0.835 to 0.914 | 4.50 to 4.63 | 0.3% |
+| white_jerseys s0 | 0.665 to 0.895 | 11.55 to 5.09 | 0% |
+| thin_objects s0 | 0.654 to 0.871 | 16.26 to 9.82 | 0% |
+| fast_pan s0 | 0.695 to 0.887 | 26.43 to 15.11 | 0.2% |
+| board_battle s7, unseen | 0.758 to 0.851 | 11.30 to 9.42 | 0% to 2.8% (3 of 106 px) |
+| thin_objects s7, unseen | 0.816 to 0.860 | 11.65 to 11.47 | 50% in both (1 of 2 px) |
+| white_jerseys s8, unseen | 0.563 to 0.893 | 15.46 to 6.87 | 0% to 0.3% |
+| fast_pan s8, unseen | 0.681 to 0.824 | 22.35 to 17.97 | 0% in both |
+| mixed s9, unseen (100 frames) | 0.751 to 0.862 | 20.77 to 16.12 | 81% to 60% (puck) |
+| mixed s0, 640x360 | 0.774 to 0.868 | 14.23 to 11.64 | 2.9% to 36% (puck, 4 of 11 px) |
+
+Seed 0 baselines at 480x270 and the 640x360 baseline were measured on CUDA. The 640x360 puck is lost for one frame, right after a cut that the detector missed.
+
+### What stands between this and 97%
+
+Uncleaned ad pixels were attributed one by one, before the rim rule. Within 3 px of a real object: 4.6 to 7.7% of the ad area, 2.6% in fast_pan. That alone exceeds the 3% budget in four of five scenarios. The cause is the outline of the network, about a pixel wide of the object on boards 16 px tall. Tuning rules trades it against sticks and pucks. A network with a sharper outline on distant boards is the next step. Flicker follows the same pixels.
+
+### Real footage
+
+- Blues at Panthers (development clip): crossbar and posts complete in the frames viewed at 45, 120 and 200 s, and in a six-second 1080p export with sound of matching length. Part of a red "W" stays where a player hides the left post.
+- The four other new games were run again without tuning on the version before the black-print and post changes. Capitals at Leafs changed by at most 27 pixels in a frame, the others not at all.
+- Still open: the paint-over during the crossfade in Capitals at Leafs, and untouched ads in close or steep views.
+
+### Verification
+
+- Protected files and Ruff passed, with 466 CPU and 22 GPU unit tests. Synthetic acceptance: 25 failures, 24 passes, one skip and one deselection, the same 25 as before this work (coverage, PSNR, mean and p99 flicker, lock-on). `scripts/check.py` exits 1.
+- Speed at 1080p, synthetic mixed, alternating runs on a busy machine: 17.2 to 20.5 fps committed, 14.9 to 17.9 fps new. The 60 fps target fails in both. Measured before the black-print rule was added.
+- Frames were inspected as stills. No clip was watched at playing speed.
+
+## 2026-12-22 | Outline network, board light, crossfades, wrong detections
+
+Training data, checkpoints and backups are in `D:\CleanFeed`. Goal unchanged: 97% coverage, mean flicker 1.0. Neither is reached.
+
+- **Outline network** (`outline.py`, `outline.onnx`, 0.9 MB). On boards under 32 px high every picture pixel has a strip row of its own. A small network compares it with the remembered print and decides: keep the whole pixel or give it to the reconstruction. Trained on synthetic scenes only (1,260 recordings, seeds 1000 to 1069, 2000 to 2069, 3000 to 3069), threshold chosen on seeds 1100 to 1109. At 25 damaged object-frames there, ads left fell from 5.8% to 4.6% when the data was tripled. Longer training on the first third only overfitted, so more scenes are the lever. A pixel at least 80 levels away from all known print around it is always kept (cost 0.08 points, no object saved in the synthetic scenes, meant for real footage). A version that blended partly covered pixels damaged far more objects and was dropped.
+- **Board light** (`light.py`). Brightness along the board is fitted to bare white gaps and gentle changes inside one-colour print. Colour error on synthetic scenes fell from 3.9-6.2 to 2.6-4.1 levels, on real bare board (Blues at Panthers) from 4.5 to 3.9 and 2.5 to 2.0, once up from 1.2 to 1.3.
+- **Crossfades** are recognised and left alone. Two nearly identical wide views fading into each other are still missed.
+- **Wrong detections.** In 3 to 8% of the sampled detections in five real games the "boards" were hardly taller than their kick plate: stripes on jerseys, the plate itself, a goal. All 12 samples looked at were wrong. Such detections are now rejected. No synthetic scene has any. The fault was noticed in Mammoth at Canucks, so that game is no longer untouched.
+- **Board height** may not leap from one picture to the next (a yellow panel taken for the rail).
+- **Goal posts** on distant boards are kept if their red paint runs on through the kick plate.
+- The faint-smear redraw is off on distant boards. It saved no puck in three scenes and cost coverage.
+- **Lowest possible flicker.** With a perfect outline and smooth paint the metric still gives 0.80 (board_battle), 1.14 (thin_objects, white_jerseys), 1.37 (fast_pan) and 1.46 (mixed). A limit of 1.0 can be met in one of five scenes.
+
+### Synthetic, CPU path, previous working version to new
+
+| Case | Coverage | Mean flicker |
+|---|---|---|
+| mixed s0 | 0.884 to 0.939 | 10.34 to 6.44 |
+| board_battle s0 | 0.914 to 0.952 | 4.63 to 3.54 |
+| white_jerseys s0 | 0.895 to 0.956 | 5.09 to 3.25 |
+| thin_objects s0 | 0.871 to 0.946 | 9.82 to 5.67 |
+| fast_pan s0 | 0.887 to 0.960 | 15.11 to 7.01 |
+| mixed s31, unseen | 0.852 to 0.925 | 14.52 to 8.68 |
+| board_battle s30, unseen | 0.921 to 0.958 | 5.26 to 3.07 |
+| white_jerseys s30, unseen | 0.812 to 0.928 | 8.90 to 4.37 |
+| thin_objects s30, unseen | 0.910 to 0.957 | 6.79 to 3.85 |
+| fast_pan s30, unseen | 0.891 to 0.957 | 11.05 to 5.45 |
+
+All game-protection limits pass on seed 0. Unseen: a 5 px puck lost for one frame (thin_objects s30; the previous version lost 10 of 12 px in another), and 112 of 408 px of a motion-blurred stick with about 4% opacity (mixed s31).
+
+### Real footage, frames viewed as stills
+
+- Blues at Panthers, 360p and 720p; Blue Jackets at Flyers, Capitals at Leafs, Hurricanes at Golden Knights and Mammoth at Canucks at 720p. Where boards are taller than 32 px the output is nearly the same as before. On small boards more print is gone (a whole Snickers sign), but letters touching a player or the goal still stay, once a little more than before.
+- Still open: ads in close or steep views, a "Tropical Financial" sign on the glass replaced by a dark patch.
+
+### Verification
+
+- Protected files and Ruff passed, with 521 CPU and 22 GPU unit tests. Synthetic acceptance: 24 failures, 25 passes, one skip and one deselection. Lock-on in fast_pan passes for the first time. Coverage, PSNR and both flicker limits fail in all five scenarios, lock-on in four. `scripts/check.py` exits 1.
+- Speed, CPU path, median per frame in three alternating runs: 32 to 37 ms before and 45 to 54 ms now at 480x270, 41 to 48 ms and 45 to 58 ms at 1280x720. GPU speed was not measured.
+- No clip was watched at playing speed.

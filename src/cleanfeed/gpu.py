@@ -43,7 +43,8 @@ extern "C" __global__ void composite(
     float vn = fminf(1.f, (y-top)/fmaxf(.001f,h));
     if (masks && keep[(1+min(masks-1,(int)(vn*masks)))*width+x]) return;
     float cov = fminf(1.f, fminf(y+.5f, bottom) - fmaxf(y-.5f, top));
-    float a = cov * fminf(1.f, fminf(y-top,bottom-y)/fmaxf(1.f,(float)feather*h));
+    cov = fmaxf(0.f, 2.f*cov-1.f);
+    float a = cov * fminf(1.f, (fminf(y-top,bottom-y)+.5f)/fmaxf(1.f,(float)feather*h));
     float vx = x * (1.f/max(1,width-1)) * 2.f - 1.f;
     float vy = fminf(fmaxf(vn*rows-.5f,0.f),rows-1.f) * (1.f/max(1,rows-1)) * 2.f - 1.f;
     float xx = (vx+1.f)*.5f*(width-1);
@@ -197,7 +198,8 @@ class GpuCompositor:
         ys = torch.arange(y_lo, y_hi, device=self.dev, dtype=torch.float32)[:, None]
         cov = (torch.minimum(ys + 0.5, bot) - torch.maximum(ys - 0.5, top)).clamp(0, 1)
         ramp = (feather_frac * (bot - top)).clamp(min=1.0)
-        edge = (torch.minimum(ys - top, bot - ys) / ramp).clamp(0, 1)
+        cov = (2 * cov - 1).clamp(min=0)
+        edge = ((torch.minimum(ys - top, bot - ys) + 0.5) / ramp).clamp(0, 1)
         alpha = cov * edge
         kc = torch.as_tensor(keep_cols[x0:x0 + width], device=self.dev)
         alpha = alpha * (~kc)[None, :].float()

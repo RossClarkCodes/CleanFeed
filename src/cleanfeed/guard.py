@@ -14,10 +14,32 @@ import numpy as np
 from .frames import GpuFrame
 from .geometry import BoardGeometry, _centre
 from .ink import filter_print
+from .outline import OutlineNet
+from .printmem import PUCK, PrintMemory
 
 # Rows 16..47 correspond exactly to the 32 samples used by the compositor.
 FACE = slice(16, 48)
 _CONTEXT_ROWS = 80
+# Repeated print is released where the network leans towards background. A dark
+# stick across dark lettering looks like the print behind it, and a goal net is
+# mostly gaps. Ask for a clear background score within reach of a player and in
+# columns where the kick plate is hidden.
+RELEASE_BELOW, RELEASE_NEAR = -2., -4.5
+REACH, DARK = 1., 110       # share of the board height, grey level
+# A black jersey in front of black print looks the same as the print alone. The
+# network leans only weakly towards background there, print by itself scores
+# lower still.
+RELEASE_INK, INK, INK_REACH = -6.2, 60, .25      # score, grey level, board heights
+# Rows and columns around recognised foreground that are never released. The
+# outline of the network is about a pixel tight on frames and shafts.
+FRINGE_ROWS, FRINGE_COLS = 5, 3
+# The mask leaves a rim of print around a player. Where the print behind is known
+# and differs from the player and from black equipment by at least APART levels,
+# a pixel with less than these shares of either colour is board. Never decide
+# this way against the network.
+APART, OF_PLAYER, OF_BLACK, RIM_BELOW = 80., .03, .01, -2.
+# Frame displacements kept unconditionally at the leading edge of a fast pan.
+PAN_MARGIN = 1.
 
 
 class _CudaGuard:
@@ -95,6 +117,8 @@ class ForegroundGuard:
     def __init__(self, cuda=False):
         self.cuda = _CudaGuard() if cuda else None
         self.net = None if cuda else cv2.dnn.readNetFromONNX(str(Path(__file__).with_name("guard.onnx")))
+        self.print = PrintMemory()
+        self.outline = OutlineNet()
         self.reset()
 
     def reset(self):
@@ -103,6 +127,10 @@ class ForegroundGuard:
         self.moving = None
         self.score = None
         self.context = None
+        self.print.reset()
+        self.veil = None       # opacity of faint puck smears, (32, width) float32
+        self.tight = None      # outline on distant boards, (32, width) bool
+        self.pixels = None     # the single picture pixels it was drawn on, (32, width, 3)
 
     def _predict(self, access, g):
         height = g.kick_top - g.board_top
@@ -211,11 +239,88 @@ class ForegroundGuard:
         radius = round(.27 * height) + 2
         return cv2.dilate(candidate.astype(np.uint8), np.ones((5, 2 * radius + 1), np.uint8))
 
+    @staticmethod
+    def _player_colour(seen, score, strip):
+        """Colour of the nearest visible part of a player, and how much of it is near."""
+        core = cv2.erode(((score > 1.5) | (seen.changed & (score > -1))).astype(np.float32), np.ones((3, 3), np.uint8))
+        if seen.behind is None or not core.any():
+            return None
+        image = strip.astype(np.float32)
+        colour = weight = None
+        # From ever wider surroundings.
+        for size in ((9, 7), (21, 11), (41, 21)):
+            w = cv2.blur(core, size)
+            c = cv2.blur(image * core[..., None], size) / np.maximum(w, 1e-4)[..., None]
+            if colour is None:
+                colour, weight = c, w
+            else:
+                far = weight < .02
+                colour[far], weight[far] = c[far], w[far]
+        return colour, weight
+
+    @staticmethod
+    def _settled(seen, score, gray, hidden, height):
+        """Known print with nothing in front of it, going by all the evidence."""
+        person = ((score > 0) | seen.changed).view(np.uint8)
+        person = cv2.morphologyEx(person, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+        doubt = cv2.dilate(person, np.ones((15, 2 * round(REACH * float(height)) + 1), np.uint8)) > 0
+        doubt &= gray < DARK
+        doubt[:, hidden] = True
+        fringe = cv2.dilate(person, np.ones((FRINGE_ROWS, FRINGE_COLS), np.uint8)) > 0
+        columns = cv2.dilate(person.max(0)[None], np.ones((1, 2 * round(INK_REACH * float(height)) + 1), np.uint8))
+        below = np.where(doubt, np.float32(RELEASE_NEAR), np.float32(RELEASE_BELOW))
+        below[(columns > 0) & (gray < INK)] = RELEASE_INK
+        return seen.same & ~fringe & (score < below)
+
+    @staticmethod
+    def _rim(seen, score, player):
+        """Board beside a player, told apart by the print that is known there."""
+        candidate = seen.same & (score < RIM_BELOW)
+        if player is None or not candidate.any():
+            return np.zeros(score.shape, bool)
+        colour, weight = player
+        toward = colour - seen.behind
+        apart = (toward * toward).sum(2)
+        share = (seen.diff * toward).sum(2) / np.maximum(apart, 1.)
+        darker = np.float32(PUCK) - seen.behind
+        black = (darker * darker).sum(2)
+        ink = (seen.diff * darker).sum(2) / np.maximum(black, 1.)
+        return (candidate & (weight > .005) & (apart > APART ** 2) & (black > APART ** 2)
+                & (share < OF_PLAYER) & (ink < OF_BLACK))
+
+    @staticmethod
+    def _unrecognised(seen, height):
+        """Keep whatever stands in front of known print, recognised or not.
+
+        The ends of a smear are fainter than its core, so widen those a little.
+        """
+        found = seen.changed.astype(np.uint8)
+        # Isolated samples are compression noise.
+        found &= cv2.boxFilter(found, cv2.CV_16U, (5, 3), normalize=False, borderType=cv2.BORDER_CONSTANT) >= 4
+        reach = 2 * max(2, round(.12 * float(height))) + 1
+        return found | cv2.dilate(seen.smear.view(np.uint8), np.ones((5, reach), np.uint8))
+
     def update(self, access, g: BoardGeometry, dx: float, occ: np.ndarray):
         strip, score = self._predict(access, g)
         self.score = score
         changes = self._changes(strip, g.x0, dx)
         _ignore_synchronised_print(changes, strip, score, occ)
+        height = _centre(g.kick_top - g.board_top)
+        # A goal net leaves gaps in the hidden kick plate. Close them.
+        gap = 2 * max(2, round(.6 * float(height))) + 1
+        hidden = cv2.morphologyEx(np.pad(occ.astype(np.uint8), gap)[None], cv2.MORPH_CLOSE,
+                                  np.ones((1, gap), np.uint8))[0, gap:-gap] > 0
+        # Letters are resolved on closer boards, and the stroke rules below tell
+        # them from equipment. A fast puck darkens those boards no more than a
+        # letter that is slightly out of register, so the memory cannot help.
+        distant = height < 32
+        self.tight = None
+        if distant:
+            seen = self.print.update(cv2.convertScaleAbs(strip), g.x0, dx, score, height=float(height))
+            self.veil = seen.veil
+        else:
+            self.print.reset()
+            self.veil = None
         # A weak prediction is useful along the outline of a player. In the
         # middle of a graphic require stronger support before keeping a blob.
         candidate = (score > -2.6).view(np.uint8)
@@ -225,6 +330,10 @@ class ForegroundGuard:
         n, labels = cv2.connectedComponents(candidate, ltype=kind)
         support = np.zeros(n, bool)
         gray = cv2.cvtColor(strip, cv2.COLOR_BGR2GRAY)
+        settled = np.zeros(score.shape, bool)
+        if distant:
+            player = self._player_colour(seen, score, strip)
+            settled = self._settled(seen, score, gray, hidden, height)
         # A single saturated full-width graphic can have line art resembling
         # a stick. Look for dark equipment or contact with the ice before
         # retaining disconnected strokes in this case.
@@ -254,7 +363,6 @@ class ForegroundGuard:
         chroma = peak - cv2.min(b, cv2.min(green, red))
         panel = cv2.blur(gray, (19, 19))
         dark = (chroma < 16) | (peak < 48) | (panel < 114)
-        height = _centre(g.kick_top - g.board_top)
         # On a distant board a motion-blurred puck may have only one
         # dark sample. Widen the guard in proportion to that uncertainty.
         unresolved = np.clip((32. - height) / 12., 0., 1.)
@@ -280,19 +388,32 @@ class ForegroundGuard:
             if tall.any():
                 bright = cv2.dilate((gray > 115).view(np.uint8), np.ones((13, 13), np.uint8))
                 dark &= ~(_component_mask(tall, ids) & (bright > 0) & (score < -.5))
-        core = (weak & dark & ((gray < 40) | (score > -2.2))).astype(np.uint8)
+        # Darkness alone is not evidence of a puck where the same dark print
+        # has been in this place on the board before.
+        core = (weak & dark & ~settled & ((gray < 40) | (score > -2.2))).astype(np.uint8)
         trail = max(3 + round(2 * unresolved), round(.14 * height))
         shadow = cv2.dilate(core, np.ones((9, 2 * trail + 1), np.uint8))
         support[0] = False
         mask = _component_mask(support, labels).view(np.uint8) | shadow
+        if distant:
+            # Places where something puck-like is protected. Dark clothing that
+            # belongs to a recognised body is not a puck.
+            body = cv2.morphologyEx((score > 1.5).view(np.uint8), cv2.MORPH_OPEN,
+                                    np.ones((9, max(3, round(.3 * float(height)))), np.uint8))
+            loose = (cv2.dilate(body, np.ones((5, 3), np.uint8)) == 0).view(np.uint8)
+            small = cv2.dilate(core & loose, np.ones((9, 2 * trail + 1), np.uint8))
+            # The faint edge of a stick shows mostly the print behind it.
+            thin = cv2.dilate((score > 0).view(np.uint8) & loose, np.ones((5, 5), np.uint8)) > 0
         if changes is not None:
             mask |= changes
+            if distant:
+                small |= changes
         # Preserve painted rink lines crossing the kick plate and narrow
         # obstructions that run from the ice through the board.
         through = cv2.morphologyEx(occ[None].astype(np.uint8), cv2.MORPH_CLOSE, np.ones((1, 3), np.uint8))
         # Only occluded columns can support a continuous painted stripe.
         # Skip the source-frame read entirely if none are plausible.
-        columns = np.flatnonzero(through[0])
+        columns, lines = np.flatnonzero(through[0]), []
         if columns.size:
             sample = strip[3:-3:3, columns]
             constant = np.ptp(sample, axis=0).max(axis=1) < 65
@@ -304,12 +425,17 @@ class ForegroundGuard:
                 # A neutral white post can match plain boards behind it.
                 painted = (np.ptp(kick, axis=1) > 38) | (kick.max(axis=1) < 135)
                 mask[:, columns[continuous & painted]] = 1
+                # Blue and red. A black helmet below a black panel looks like a post.
+                lines = columns[continuous & (np.ptp(kick, axis=1) > 38)]
         # A flying puck can be barely darker than a dark ad, and occupy
         # only a couple of scanlines after motion blur.
         dip = cv2.morphologyEx(gray, cv2.MORPH_BLACKHAT, np.ones((9, 1), np.uint8))
-        faint = ((gray < 39) & (dip > 4) & dark).astype(np.uint8)
+        faint = ((gray < 39) & (dip > 4) & dark & ~settled).astype(np.uint8)
         streak = cv2.morphologyEx(faint, cv2.MORPH_OPEN, np.ones((1, 3), np.uint8))
-        mask |= cv2.dilate(streak, np.ones((5, 7), np.uint8))
+        streak = cv2.dilate(streak, np.ones((5, 7), np.uint8))
+        mask |= streak
+        if distant:
+            small |= streak
         radius = int(np.clip(round(height / 30), 1, 4))
         fast_pan = abs(dx) > .025 * access.width
         if fast_pan:
@@ -323,6 +449,12 @@ class ForegroundGuard:
             mask[fringe & (score < -2.)] = 0
         if self.context is not None:
             mask = filter_print(self.context, score, occ, height, mask, gray, changes)
+        # The safety fringe around a player also covers print beside them.
+        if distant:
+            mask[settled & ~thin] = 0
+            small = cv2.dilate(small, np.ones((5, 5), np.uint8))
+            mask[self._rim(seen, score, player) & ~thin & (small == 0)] = 0
+            mask |= self._unrecognised(seen, height)
         moving = self._moving_streaks(gray, g.x0, dx, height, score)
         self.moving = moving
         if moving is not None:
@@ -334,14 +466,26 @@ class ForegroundGuard:
             clear = (gray > 175) & (chroma < 23)
             nearby = cv2.dilate((score > 1).astype(np.uint8), np.ones((25, 2 * round(.9 * height) + 1), np.uint8))
             tape = clear & (nearby > 0) & (dip > 3) & (dip < 35)
-            mask |= cv2.dilate(tape.astype(np.uint8), np.ones((5, 5), np.uint8)) & clear
+            tape = cv2.dilate(tape.astype(np.uint8), np.ones((5, 5), np.uint8)) & clear
+            mask |= tape
+        if distant:
+            # A single open pixel inside a puck-like mark belongs to it.
+            mask[:, 1:-1] |= mask[:, :-2] & mask[:, 2:] & small[:, 1:-1]
         if fast_pan:
             # During a whip pan there is no temporal evidence for newly
             # visible columns. Keep clipped silhouettes at the trailing edge too.
             # The rail fit also uses the previous frame. Allow two frame
             # displacements at the leading edge when that fit extrapolates.
-            margin = min(int(np.ceil(2 * abs(dx))) + radius, int(.22 * access.width))
+            margin = min(int(np.ceil(PAN_MARGIN * abs(dx))) + radius, int(.22 * access.width))
             mask[:, :margin if dx > 0 else 2] = 1
             mask[:, -(margin if dx < 0 else 2):] = 1
+        if distant:
+            # The rules above err on the wide side. Draw the final line here.
+            self.tight, self.pixels = self.outline(access, g, seen, score, mask, float(height))
+            # Rink lines painted on the boards are not in its training scenes.
+            self.tight[:, lines] = True
+            # Nor is white tape on white boards. Pale print seen before is not tape.
+            self.tight |= (tape > 0) & ~seen.same
+            mask = self.tight.astype(np.uint8)
         return strip, mask.astype(bool)
 

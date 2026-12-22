@@ -691,9 +691,51 @@ def _corner_tip(small: np.ndarray, x: int, direction: int, rail: np.ndarray, kic
     return _smooth1d(np.r_[rail[-1], path, path[-1] + slope], .85)[1:-1]
 
 
+def _behind_player(yellow: np.ndarray, x: int, direction: int, rail: np.ndarray, kick: np.ndarray,
+                   thickness: float) -> tuple[np.ndarray, np.ndarray]:
+    """Continue straight boards to the picture edge behind a player who stands there.
+
+    Only when the kick plate comes into view again next to the edge, at the
+    height where the visible part points. Returns the rail and the kick plate.
+    """
+    none = np.empty(0), np.empty(0)
+    height, width = yellow.shape
+    n = width - x if direction > 0 else x + 1
+    if not 3 <= n <= .08 * width or len(kick) < .5 * width:
+        return none
+    # The player also bends the measured lines. Look further back.
+    at = np.arange(1. - len(kick) // 3, 1)
+    line, good = kick[-len(at):], np.ones(len(at), bool)
+    for _ in range(3):
+        slope, start = np.polyfit(at[good], line[good], 1)
+        off = np.abs(slope * at + start - line)
+        good = off <= max(.6, np.median(off))
+    if abs(slope) > .06 or (off < 1.).mean() < .7:
+        return none
+    bottom = start + slope * np.arange(1., n + 1)
+    top = bottom - np.median((kick - rail)[-len(at):])
+    columns = x + direction * np.arange(n)
+    middle, above = np.rint(bottom + .5 * thickness + .5).astype(int), np.rint(bottom).astype(int) - 3
+    if middle.max() >= height or above.min() < 0:
+        return none
+    plate = (yellow[middle, columns] > 0) & (yellow[above, columns] == 0)
+    if not plate[-3:].all() or plate.sum() < 4:
+        return none
+    return top, bottom
+
+
 def downscale(frame: np.ndarray, det_width: int = 640) -> np.ndarray:
     h, w = frame.shape[:2]
     return cv2.resize(frame, (det_width, max(1, round(h * det_width / w))), interpolation=cv2.INTER_AREA)
+
+
+# Real boards are three to five times as tall as their kick plate.
+THICKEST_PLATE = .6
+
+
+def plausible(g: BoardGeometry) -> bool:
+    """Whether the proportions can be those of rink boards, and not of a jersey or a part of the plate."""
+    return float(np.median(g.kick_bottom - g.kick_top)) < THICKEST_PLATE * float(np.median(g.kick_top - g.board_top))
 
 
 def detect_board(frame: np.ndarray, det_width: int = 640, small: np.ndarray | None = None,
@@ -749,6 +791,17 @@ def detect_board(frame: np.ndarray, det_width: int = 640, small: np.ndarray | No
     right = _corner_tip(small, kp["x1"], 1, rail, kick)
     thickness = kick_thickness(kp)
     evidence = kp["evidence"]
+    if not bent:
+        ends = [_behind_player(kp["mask"], x, way, rail[::way], kick[::way], float(np.median(thickness)))
+                for x, way in ((kp["x0"] - 1, -1), (kp["x1"], 1))]
+        more = [len(top) for top, _ in ends]
+        if any(more):
+            kick = np.r_[ends[0][1][::-1], kick, ends[1][1]]
+            rail = np.r_[ends[0][0][::-1], rail, ends[1][0]]
+            thickness = np.pad(np.broadcast_to(thickness, len(kick) - sum(more)), more, mode="edge")
+            evidence = np.pad(evidence, more)
+            sx = np.arange(kp["x0"] - more[0], kp["x1"] + more[1], dtype=np.float64)
+            left = right = np.empty(0)
     if len(left) or len(right):
         # Keep the lower boundary slightly inside the panel where it is
         # inferred. Do not use inferred samples as new kick plate evidence.
