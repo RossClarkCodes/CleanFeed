@@ -46,6 +46,10 @@ OBJECTS, STANDS_OUT = 5, 1.6
 # Two panel changes within about a second mean an animated display. It counts
 # as unknown until it has been still for that long.
 CHANGE, UNSTEADY = .3, .5
+# Nobody sees the print behind a player change. If the board around it has become
+# this much lighter or darker since, in 8-bit levels, or was just replaced by
+# something this different, then what is known there is out of date.
+OUTDATED, REPLACED = 14., 30.
 
 
 @dataclass
@@ -148,15 +152,17 @@ class PrintMemory:
         self.age = None        # agreeing observations. Zero: nothing is known here
         self.miss = None       # consecutive pictures that disagreed
         self.churn = None      # how often the print here was replaced lately
+        self.drift = None      # change of the board around a covered place since it was last seen
         self.speed = 0.
         self.x0 = 0
 
     def update(self, strip: np.ndarray, x0: int, dx: float, score: np.ndarray,
-               height: float | None = None) -> Evidence:
+               height: float | None = None, smears: bool = True) -> Evidence:
         """Compare a uint8 BGR strip whose column 0 is frame column ``x0``.
 
         ``dx`` is the camera motion since the last call. ``height`` is the
-        height of the boards in frame pixels.
+        height of the boards in frame pixels. Without ``smears`` nobody looks for
+        faint pucks.
         """
         height = float(height or len(strip))
         clear = score < LEARN_BELOW
@@ -170,6 +176,7 @@ class PrintMemory:
             self.age = clear.astype(np.uint8)
             self.miss = np.zeros_like(self.age)
             self.churn, self.speed = np.zeros(clear.shape, np.float32), abs(dx)
+            self.drift = np.zeros((*clear.shape, 3), np.float32)
             return Evidence(*np.zeros((3, *clear.shape), bool), np.zeros(clear.shape, np.float32))
         rows, width = clear.shape
         inside = (cols >= 0) & (cols <= self.plate.shape[1] - 1)
@@ -186,14 +193,14 @@ class PrintMemory:
         # object is not. Pick one small shift per neighbourhood, then compare.
         # A camera that speeds up or brakes also changes the motion blur. Then
         # try the sharper picture with the missing blur added.
-        now, base = strip.astype(np.float32), plate.astype(np.float32)
-        pairs = [(now, base, 0.)]
+        pairs = [(strip, plate, 0.)]
         for shift in (-.5, .5):
-            pairs.append((now, cv2.remap(self.plate, mx + np.float32(shift), my, cv2.INTER_LINEAR,
-                                         borderMode=cv2.BORDER_REPLICATE).astype(np.float32), .4))
+            pairs.append((strip, cv2.remap(self.plate, mx + np.float32(shift), my, cv2.INTER_LINEAR,
+                                           borderMode=cv2.BORDER_REPLICATE), .4))
         smear = SHUTTER * abs(dx * dx - self.speed * self.speed) ** .5
         if smear >= 1.5:
             size = (int(smear) | 1, 1)
+            now, base = strip.astype(np.float32), plate.astype(np.float32)
             if abs(dx) > self.speed:
                 pairs.append((now, cv2.blur(base, size), .4))
             else:
@@ -201,15 +208,16 @@ class PrintMemory:
         self.speed = abs(dx)
         best = cost = behind = None
         for seen, ref, handicap in pairs:
-            diff = cv2.subtract(seen, ref)
-            weight = cv2.blur(cv2.min(_highest(cv2.absdiff(seen, ref)), 30.), (25, 9)) + np.float32(handicap)
+            weight = cv2.min(_highest(cv2.absdiff(seen, ref)), 30.).astype(np.float32, copy=False)
+            weight = cv2.blur(weight, (25, 9)) + np.float32(handicap)
             if best is None:
-                best, cost, behind = diff, weight, ref.copy()
+                cost, behind = weight, ref.astype(np.float32)
+                best = cv2.subtract(seen, ref, dtype=cv2.CV_32F)
             else:
                 pick = cv2.compare(weight, cost, cv2.CMP_LT)
                 cost = cv2.min(cost, weight)
-                cv2.copyTo(diff, pick, best)
-                cv2.copyTo(ref, pick, behind)
+                cv2.copyTo(cv2.subtract(seen, ref, dtype=cv2.CV_32F), pick, best)
+                cv2.copyTo(ref if ref.dtype == np.float32 else ref.astype(np.float32), pick, behind)
         kernel = np.ones((5, 3), np.uint8)
         contrast = _highest(cv2.subtract(cv2.dilate(plate, kernel), cv2.erode(plate, kernel))).astype(np.float32)
         slack = EDGE * contrast
@@ -229,15 +237,41 @@ class PrintMemory:
         age = np.where(fresh, clear, np.where(match, np.minimum(age, 250) + 1, age)).astype(np.uint8)
         miss[fresh] = 0
         refresh = fresh | (match & clear)
-        plate[refresh] = strip[refresh]
+        drift = self.drift[:, near]
+        outdated = self._outdated(strip, plate, drift, known & clear & (match | replaced), known & ~refresh, height)
+        age[outdated] = 0
+        drift[refresh | outdated | ~known] = 0
+        cv2.copyTo(strip, refresh.view(np.uint8), plate)
         # Scrolling and colour-cycling panels never settle. Say nothing there.
         # Someone in front of a panel that changes colour was adopted with it.
         solid = cv2.blur(replaced.astype(np.float32), wide) > .4
         churn = churn * .97 + CHANGE * solid
         usable = (age >= TRUSTED) & (churn < UNSTEADY) & ~panel
-        smear, veil = self._smears(behind, best, usable, height)
-        self.plate, self.age, self.miss, self.churn, self.x0 = plate, age, miss, churn, x0
+        smear, veil = self._smears(behind, best, usable, height) if smears else (np.zeros_like(usable), None)
+        self.plate, self.age, self.miss, self.churn, self.drift, self.x0 = plate, age, miss, churn, drift, x0
         return Evidence(match & usable, usable & differs, smear, veil, usable, behind, best, times)
+
+    @staticmethod
+    def _outdated(strip, plate, drift, seen, covered, height):
+        """Covered places whose surroundings are no longer what they were. Adds to ``drift``."""
+        if not covered.any():
+            return covered
+        rows, width = seen.shape
+        small, size = (max(1, width // 4), rows // 2), (max(9, int(height / 3)) | 1, 9)
+        step = cv2.subtract(strip, plate, dtype=cv2.CV_32F)
+        step[~seen] = 0
+
+        def around(values):
+            return cv2.blur(cv2.resize(values, small, interpolation=cv2.INTER_AREA), size)
+
+        share = around(seen.astype(np.float32))
+        enough = share > .05
+        share = np.where(enough, share, np.inf).astype(np.float32)
+        swapped = (around(_highest(cv2.absdiff(step, 0.))) / share > REPLACED).astype(np.float32)
+        move = cv2.resize(around(step) / share[..., None], (width, rows), interpolation=cv2.INTER_LINEAR)
+        drift[covered] += move[covered]
+        far = _highest(np.abs(drift)) > OUTDATED
+        return covered & (far | (cv2.resize(swapped, (width, rows), interpolation=cv2.INTER_NEAREST) > 0))
 
     @staticmethod
     def _smears(print_, diff, usable, height):

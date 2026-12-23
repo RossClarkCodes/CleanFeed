@@ -15,6 +15,7 @@ from . import gpu
 from .amber import separate_amber
 from .api import FrameResult
 from .badge import clear_badge
+from .close import CloseOutline
 from .crossing import protect_crossings, white_helmets
 from .deglint import Observation, resolve
 from .foreground import caprail_occlusion, keep_columns, kickplate_occlusion
@@ -281,6 +282,19 @@ def _recover_rail(g, prev, small, width, dx, dy):
     return candidate
 
 
+def _outline(a):
+    """What the compositor must leave alone. On close boards a finer outline corrects the older one."""
+    mask, finer = a["fg_strip"], a.get("finer")
+    if mask is None or finer is None:
+        return mask
+    if a.get("outline") is None:
+        outline, more = finer
+        keep, found = outline.result()
+        times = len(keep) // len(mask)
+        a["outline"] = np.repeat(mask, times, 0) & keep | found | np.repeat(more, times, 0)
+    return a["outline"]
+
+
 class ClassicalPipeline:
     """Baseline A: kick-plate geometry + kick-plate occlusion keep-mask + smooth white board field.
 
@@ -305,6 +319,7 @@ class ClassicalPipeline:
         self.shots = ShotTracker()
         self.model = BoardModel()
         self.guard = ForegroundGuard(self.device == "cuda") if use_guard else None
+        self.close = CloseOutline(self.device == "cuda") if use_guard else None
         self.glass = GlassTracker() if use_guard and clean_glass else None
         self.ice = IceCleaner.load(ice_profile) if ice_profile is not None else None
         self.graphics = ScorebugTracker()
@@ -332,6 +347,7 @@ class ClassicalPipeline:
             self.glass.reset()
         if self.guard is not None:
             self.guard.reset()
+            self.close.reset()
         if self.plate is not None:
             self.plate.reset()
         if self.gpu_plate is not None:
@@ -429,7 +445,7 @@ class ClassicalPipeline:
                 g = _bridge_rail_spikes(g, self.prev_geom, dx, dy, w)
             g = self._temporal_blend(g, self.prev_geom, dx, dy, w)
         t2 = time.perf_counter()
-        fg_strip, warm = None, True
+        fg_strip, finer, warm = None, None, True
         strip = None
         if self.guard is not None:
             g = bridge_photo(g, w)
@@ -450,7 +466,13 @@ class ClassicalPipeline:
                 task = _SURFACES.submit(_track_surfaces, *args)
         if self.guard is not None:
             try:
+                # The finer outline is drawn on another thread meanwhile.
+                close = []
+                self.guard.judged = lambda score: close.append(self.close.look(access, g, dx, score))
                 strip, fg_strip = self.guard.update(access, g, dx, raw_occ)
+                loose = fg_strip
+                if close:
+                    close.append(self.close.judge(close[0], loose))
                 fg_strip = refine(strip, fg_strip, g, raw_occ)
                 fg_strip = self.history.update(strip, fg_strip, g, dx, self.guard.score, raw_occ, self.guard.moving)
                 if task is not None:
@@ -493,11 +515,21 @@ class ClassicalPipeline:
             before_visor = fg_strip
             fg_strip = seal_visor(strip, before_visor, self.guard.score)
             protected |= fg_strip & ~before_visor
-            protect_paint(strip, fg_strip, protected, find_lines(f["small"], g, w), g)
+            lines = find_lines(f["small"], g, w)
+            protect_paint(strip, fg_strip, protected, lines, g)
             if self.guard.tight is not None:
                 # The rules above allow for a loose outline. This one is tight.
                 fg_strip = fg_strip & self.guard.tight
                 protected &= fg_strip
+                self.close.reset()
+            else:
+                # Painted lines stand as still as print does.
+                more = np.zeros_like(fg_strip)
+                protect_paint(strip, more, np.zeros_like(fg_strip), lines, g)
+                # Some of these lines were only a guess, and the rules above have dropped it.
+                lines = self.guard.lines
+                more[:, lines] = fg_strip[:, lines]
+                finer = self.close.decide(close[-1], fg_strip | loose), more
             # A goal stands still before the boards, so the print memory takes it for print.
             frame_of_goal = goal_frame(strip, self.guard.score, float(np.median(g.kick_top - g.board_top)))
             posts = goal_posts(access, g, self.guard.pixels) if self.guard.tight is not None else None
@@ -505,6 +537,8 @@ class ClassicalPipeline:
                 if part is not None:
                     fg_strip = fg_strip | part
                     protected |= part
+                    if finer is not None:
+                        more |= part
             for left, top, right, bottom in f["boxes"]:
                 j = slice(max(0, left - g.x0), max(0, right - g.x0))
                 if np.any(g.board_top[j] < bottom):
@@ -513,6 +547,8 @@ class ClassicalPipeline:
                     region = (y < bottom + 1) & (y > top - 5)
                     fg_strip[:, j] |= region
                     protected[:, j] |= region
+                    if finer is not None:
+                        more[:, j] |= region
             occ, keep_cols = raw_occ, np.zeros(w, bool)
             warm = settled and (self.prev_geom is not None or f.get("confirmed", False))
             if self.history.preserve_graphic(strip, fg_strip, raw_occ):
@@ -563,12 +599,12 @@ class ClassicalPipeline:
         t["board_model"] = (time.perf_counter() - t3) * 1e3
         self.editing = True
         return {"g": g, "keep_cols": keep_cols, "occ": occ, "field": field, "shift": (dx, dy),
-                "fg_strip": fg_strip, "patches": patches, "ice": ice, "protected": protected}, conf, cut
+                "fg_strip": fg_strip, "finer": finer, "patches": patches, "ice": ice, "protected": protected}, conf, cut
 
     @staticmethod
     def _ice_only(g, patches, width, dx, dy):
         return {"g": g, "keep_cols": np.ones(width, bool), "occ": ~g.evidence, "field": None,
-                "shift": (dx, dy), "fg_strip": None, "patches": [], "ice": patches, "protected": None}
+                "shift": (dx, dy), "fg_strip": None, "finer": None, "patches": [], "ice": patches, "protected": None}
 
     def _result(self, out, a: dict, conf: float, cut: bool, t: dict, t0: float, shape) -> FrameResult:
         if a["patches"]:
@@ -585,7 +621,7 @@ class ClassicalPipeline:
             fg = board.copy()
             fg[:, ~keep_cols] = 0
             if a["fg_strip"] is not None:
-                mask = a["fg_strip"]
+                mask = _outline(a)
                 if not isinstance(mask, np.ndarray):
                     mask = mask.cpu().numpy()
                 y, x = np.nonzero(board)
@@ -621,7 +657,7 @@ class ClassicalPipeline:
             t["upload"] = (time.perf_counter() - t4) * 1e3
             t5 = time.perf_counter()
             out_gpu, _ = self.compositor.composite(fg_gpu, g.x0, g.board_top, g.kick_top, a["field"], a["keep_cols"],
-                                                   fg_strip=a["fg_strip"])
+                                                   fg_strip=_outline(a))
             t["composite"] = (time.perf_counter() - t5) * 1e3
             t6 = time.perf_counter()
             out = self.compositor.download(out_gpu)
@@ -629,7 +665,7 @@ class ClassicalPipeline:
         else:
             keep = np.zeros(frame.shape[:2], np.uint8)
             keep[:, a["keep_cols"]] = 255
-            out, _ = render(frame, g, a["field"], keep, fg_strip=a["fg_strip"])
+            out, _ = render(frame, g, a["field"], keep, fg_strip=_outline(a))
             t["composite"] = (time.perf_counter() - t4) * 1e3
         return self._result(out, a, conf, cut, t, t0, frame.shape[:2])
 
@@ -653,7 +689,7 @@ class ClassicalPipeline:
         g = a["g"]
         t5 = time.perf_counter()
         out, _ = self.compositor.composite(frame_rgb, g.x0, g.board_top, g.kick_top, a["field"], a["keep_cols"], rgb=True,
-                                           fg_strip=a["fg_strip"])
+                                           fg_strip=_outline(a))
         t["composite"] = (time.perf_counter() - t5) * 1e3
         return self._result(out, a, conf, cut, t, t0, tuple(frame_rgb.shape[:2]))
 

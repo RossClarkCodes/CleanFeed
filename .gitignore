@@ -15,6 +15,7 @@ bench/results/*.raw
 *.onnx
 !src/cleanfeed/guard.onnx
 !src/cleanfeed/outline.onnx
+!src/cleanfeed/close.onnx
 *.engine
 .env
 .env.*

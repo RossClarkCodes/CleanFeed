@@ -24,7 +24,7 @@ build-backend = "setuptools.build_meta"
 where = ["src"]
 
 [tool.setuptools.package-data]
-cleanfeed = ["guard.onnx", "guard.npz", "ink.npz", "outline.onnx"]
+cleanfeed = ["guard.onnx", "guard.npz", "ink.npz", "outline.onnx", "close.onnx", "close.npz"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

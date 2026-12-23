@@ -513,3 +513,50 @@ All game-protection limits pass on seed 0. Unseen: a 5 px puck lost for one fram
 - Protected files and Ruff passed, with 521 CPU and 22 GPU unit tests. Synthetic acceptance: 24 failures, 25 passes, one skip and one deselection. Lock-on in fast_pan passes for the first time. Coverage, PSNR and both flicker limits fail in all five scenarios, lock-on in four. `scripts/check.py` exits 1.
 - Speed, CPU path, median per frame in three alternating runs: 32 to 37 ms before and 45 to 54 ms now at 480x270, 41 to 48 ms and 45 to 58 ms at 1280x720. GPU speed was not measured.
 - No clip was watched at playing speed.
+
+## 2026-12-22 | Close boards: print beside players
+
+Reported by the owner: ads stay visible around players and referees, and sticks, heads and gloves must not suffer. The outline network of the last entry works only on boards under 32 px. On closer boards wide margins of the older rules were the final word.
+
+- **Second network** (`close.py`, `close.onnx`, 444k parameters). It sees close boards with 64 rows and the print remembered at the same place, and corrects the older outline both ways: print beside players goes, and game that the older rules had erased comes back.
+- **Trained on real broadcasts.** The pictures of a shot are laid over each other on the board. What stays is print, what differs is the game. That gave outlines for 364 shots of 22 games, plus 248 drawn scenes. Kings 3 Penguins 2, Mammoth 1 Hurricanes 0 and Oilers 5 Stars 1 were kept apart for choosing limits. All data is in `D:\CleanFeed\real`, none of it in the repository.
+- **Safeguards, each measured on those three games.** Small holes inside a player are closed. A find away from everything the main network recognises needs its vote too (drops 38% of falsely restored print and 0.6% of restored game). Something white before bare white board is left alone. Goals, painted lines and score graphics stay protected.
+- **Tried and dropped.** Running the distant-board network on shrunken strips (small gain, thinned the blue line). Comparing with known print only (11 to 19% of player pixels look the same). Letting the new network teach the print memory (no gain). More of the same training data (no gain in the last round).
+
+### Real broadcasts, three games not trained on, offline on 1,143 strips
+
+| | Before | Now |
+|---|---|---|
+| Visible print left on the strips | 16.5% | 2.7% |
+| Visible game pixels wrongly erased | 8.2% | 5.7% |
+
+The outlines come from the method above, so part of the erased share is error of the outlines themselves. 0.33% of the game pixels are lost that the previous version kept. These two rows were measured before later changes and not repeated with the final code: the vote for lone finds, the lower limit for the rest of a stick, running without the search for faint pucks, and the two corrections below.
+
+### Synthetic 720p, CPU path, seeds never used before, 24 frames
+
+| Case | Print left within 12 px of players | Stick pixels damaged | Player pixels damaged |
+|---|---|---|---|
+| thin_objects s51 | 9.0% to 4.8% | 0.13% to 0.02% | 0.24% to 0.20% |
+| board_battle s52 | 12.8% to 11.0% | 12.34% to 3.30% | 0.15% to 0.17% |
+| white_jerseys s53 | 22.9% to 13.5% | 0.58% to 0.21% | 0.07% to 0.05% |
+| mixed s54 | 31.1% to 24.5% | 7.70% to 0.85% | 7.99% to 1.49% |
+
+In thin_objects a puck before the boards is still erased in single frames (14% of puck pixels, 26% before).
+
+### Found while looking at real clips, and corrected
+
+- **Outdated print memory.** An ad that fades in over about 50 pictures behind a player left the old white board in memory at that spot. When the player moved on, the new ad there counted as an object and stayed visible. The memory now forgets covered places once the board around them has changed (`printmem.py`, `_outdated`). This rule also runs for distant boards. Two mixed scenes gave the same result with and without it there.
+- **Guessed rink lines.** The edge of a red shirt in an ad was guessed to be a rink line, dropped by the older rules, and brought back by the new step. The older decision now stands.
+
+### Real clips, 1080p export on the graphics card, two games not used for training
+
+| Clip | Speed before | Speed now | Edited pixels that jump while the picture is still, before | Now |
+|---|---|---|---|---|
+| Hurricanes 1 Golden Knights 4, 10 s | 18.7 fps | 16.0 fps | 1.92% | 2.20% |
+| Capitals 3 Leafs 0, 8 s | 30.3 fps | 22.2 fps | 3.76% | 3.15% |
+
+Single pictures of both clips were compared at full size. Nobody has watched them at playing speed.
+
+`scripts/check.py`: lint passes, 537 unit tests pass (23 more on the graphics card), 24 acceptance limits fail as before. The 60 fps limit fails too.
+
+**Still open.** Logos the main network takes for a player come back whole when there is no reliable memory of them (NHL shield in the Capitals clip). Print stays around players when it was never seen without them. Red "GOAL" boards are left as they are.

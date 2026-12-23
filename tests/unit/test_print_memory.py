@@ -266,3 +266,48 @@ def test_many_equal_smears_are_lettering_out_of_register():
 def test_a_strong_smear_stands_out_from_lettering_out_of_register():
     found = _smears_with([.4] * 7 + [.95])
     assert found[16, 385] and not found[:, :330].any()
+
+
+def _player_while_the_board_changes(after, steps, stay=6):
+    """A player covers a spot while the board turns from white to ``after`` in ``steps`` pictures, then leaves."""
+    before, after = np.full((ROWS, WIDTH, 3), 200, np.float32), after.copy()
+    for x in (*range(8, 80, 14), *range(412, 470, 14)):
+        before[8:24, x:x + 6] = after[8:24, x:x + 6] = 40     # print that stays
+    memory, spot = PrintMemory(), np.s_[4:, 200:226]
+    for i in range(4 + steps + stay):
+        share = min(1., max(0, i - 3) / steps)
+        strip = (before + share * (after - before)).astype(np.uint8)
+        score = np.full((ROWS, WIDTH), -5., np.float32)
+        if 3 < i < 4 + steps:
+            strip[spot] = (30, 25, 120)
+            score[spot] = 6.
+        seen = memory.update(strip, 0, 0., score)
+        if i == 4 + steps:
+            left = seen
+    return left, seen, spot
+
+
+def _advertisement():
+    after = np.full((ROWS, WIDTH, 3), 200, np.float32)
+    after[3:29, 90:400] = (90, 50, 40)
+    for x in range(100, 390, 18):
+        after[9:23, x:x + 7] = 225
+    return after
+
+
+def test_an_advertisement_that_fades_in_behind_a_player_is_not_taken_for_an_object():
+    for steps in (12, 50):
+        left, later, spot = _player_while_the_board_changes(_advertisement(), steps)
+        assert left.changed[spot].mean() < .05, steps
+        assert later.same[spot].mean() > .9, steps
+
+
+def test_an_advertisement_that_is_switched_behind_a_player_is_not_taken_for_an_object():
+    left, later, spot = _player_while_the_board_changes(_advertisement(), 1)
+    assert left.changed[spot].mean() < .05
+    assert later.same[spot].mean() > .9
+
+
+def test_a_slight_change_of_light_does_not_erase_what_is_behind_a_player():
+    left, _, spot = _player_while_the_board_changes(np.full((ROWS, WIDTH, 3), 194, np.float32), 20)
+    assert left.known[spot].mean() > .95

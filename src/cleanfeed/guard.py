@@ -130,6 +130,8 @@ class ForegroundGuard:
         self.print.reset()
         self.veil = None       # opacity of faint puck smears, (32, width) float32
         self.tight = None      # outline on distant boards, (32, width) bool
+        self.lines = np.zeros(0, int)  # columns of painted rink lines
+        self.judged = None     # called with the score on close boards, before the rules that take longer
         self.pixels = None     # the single picture pixels it was drawn on, (32, width, 3)
 
     def _predict(self, access, g):
@@ -303,9 +305,11 @@ class ForegroundGuard:
     def update(self, access, g: BoardGeometry, dx: float, occ: np.ndarray):
         strip, score = self._predict(access, g)
         self.score = score
+        height = _centre(g.kick_top - g.board_top)
+        if self.judged is not None and height >= 32:
+            self.judged(score)
         changes = self._changes(strip, g.x0, dx)
         _ignore_synchronised_print(changes, strip, score, occ)
-        height = _centre(g.kick_top - g.board_top)
         # A goal net leaves gaps in the hidden kick plate. Close them.
         gap = 2 * max(2, round(.6 * float(height))) + 1
         hidden = cv2.morphologyEx(np.pad(occ.astype(np.uint8), gap)[None], cv2.MORPH_CLOSE,
@@ -479,6 +483,7 @@ class ForegroundGuard:
             margin = min(int(np.ceil(PAN_MARGIN * abs(dx))) + radius, int(.22 * access.width))
             mask[:, :margin if dx > 0 else 2] = 1
             mask[:, -(margin if dx < 0 else 2):] = 1
+        self.lines = np.asarray(lines, int)
         if distant:
             # The rules above err on the wide side. Draw the final line here.
             self.tight, self.pixels = self.outline(access, g, seen, score, mask, float(height))

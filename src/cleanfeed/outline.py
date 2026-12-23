@@ -44,13 +44,20 @@ def behind_exact(behind, at):
 def inputs(strip, behind, seen, score, mask, height):
     """(1, CHANNELS, rows, width) float32. ``seen`` is the Evidence of the print memory."""
     x = np.zeros((1, CHANNELS, *score.shape), np.float32)
-    now = strip.astype(np.float32).transpose(2, 0, 1)
-    x[0, :3] = now / 127.5 - 1
+    now = [c.astype(np.float32) for c in cv2.split(strip)]
+    for out, c in zip(x[0, :3], now, strict=True):
+        np.divide(c, 127.5, out=out)
+        out -= 1
     if behind is not None:
-        met = seen.times > 0
-        old = np.rint(behind).transpose(2, 0, 1)
-        x[0, 3:6] = (old / 127.5 - 1) * met
-        x[0, 6:9] = np.clip((now - old) / 40, -3, 3) * met
+        met = (seen.times > 0).astype(np.float32)
+        for old_out, gap_out, c, old in zip(x[0, 3:6], x[0, 6:9], now, cv2.split(np.rint(behind)),
+                                            strict=True):
+            np.divide(old, 127.5, out=old_out)
+            old_out -= 1
+            old_out *= met
+            np.divide(c - old, 40, out=gap_out)
+            np.clip(gap_out, -3, 3, out=gap_out)
+            gap_out *= met
         x[0, 9] = np.minimum(seen.times, 6) / 6.
         x[0, 10] = seen.known
     x[0, 11] = np.clip(score, -8, 8) / 4
@@ -63,9 +70,10 @@ def inputs(strip, behind, seen, score, mask, height):
 def unexplained(strip, behind, seen):
     """(rows, width) bool: pixels that no known print nearby can account for."""
     around = np.ones(AROUND, np.uint8)
-    old, now = behind.astype(np.float32), strip.astype(np.float32)
-    gap = np.maximum(now - cv2.dilate(old, around), cv2.erode(old, around) - now).max(2)
-    return seen.known & (seen.times >= 2) & (gap > FAR)
+    now = strip.astype(np.float32)
+    gap = cv2.max(cv2.subtract(now, cv2.dilate(behind, around)), cv2.subtract(cv2.erode(behind, around), now))
+    b, g, r = cv2.split(gap)
+    return seen.known & (seen.times >= 2) & (cv2.max(cv2.max(b, g), r) > FAR)
 
 
 class OutlineNet:
